@@ -219,7 +219,12 @@ def ensure_cloud_dataset(
                 if (cand / "videos").exists() or (cand / "val" / "videos").exists():
                     return cand
 
-    # 2. Check if already extracted locally
+    # 2. Check if already extracted locally or pre-extracted keyframes cache is present
+    cache_pt = PROJECT_ROOT / "AI" / "datasets" / "iugc_340_keyframes_cache.pt"
+    if cache_pt.exists():
+        print(f"  [+] Pre-extracted 340 ultrasound keyframes cache ready: {cache_pt.name}")
+        return extracted_dir
+
     val_vids = list((val_dir / "videos").glob("*.avi")) if (val_dir / "videos").exists() else []
     test_vids = list((test_dir / "videos").glob("*.avi")) if (test_dir / "videos").exists() else []
     if len(val_vids) >= 40 and len(test_vids) >= 300:

@@ -452,6 +452,34 @@ def load_iugc_samples_from_extracted_dir(
             if s.subject_id not in split_subjects[sp]:
                 split_subjects[sp].append(s.subject_id)
 
+    # Fallback to pre-extracted keyframes cache if raw .avi files were not found in cloud environment
+    total_loaded = sum(len(v) for v in splits.values())
+    cache_path = BASE_DIR / "AI" / "datasets" / "iugc_340_keyframes_cache.pt"
+    if total_loaded == 0 and cache_path.exists():
+        print(f"  [+] Loading pre-extracted 340 ultrasound keyframes cache from {cache_path.name}...", flush=True)
+        packed = torch.load(cache_path, map_location="cpu", weights_only=False)
+        split_subjects = packed["split_subjects"]
+        for sp_name, raw_list in packed["splits"].items():
+            for item in raw_list:
+                img_arr = np.frombuffer(item["img_png"], dtype=np.uint8)
+                image_bgr = cv2.imdecode(img_arr, cv2.IMREAD_COLOR)
+                mask_cls = None
+                if item["mask_png"] is not None:
+                    m_arr = np.frombuffer(item["mask_png"], dtype=np.uint8)
+                    mask_cls = cv2.imdecode(m_arr, cv2.IMREAD_UNCHANGED)
+                splits[sp_name].append(
+                    TrainingSample(
+                        subject_id=item["subject_id"],
+                        video_name=item["video_name"],
+                        frame_index=item["frame_index"],
+                        image_bgr=image_bgr,
+                        mask_classes=mask_cls,
+                        is_standard_plane=item["is_standard_plane"],
+                        gt_biometry=item["gt_biometry"],
+                        quality_score=item["quality_score"],
+                    )
+                )
+
     # Verify strict patient-level disjointness across train, val, and held-out test splits
     subj_sets = {s: set(split_subjects[s]) for s in ("train", "val", "test")}
     assert subj_sets["train"].isdisjoint(subj_sets["val"]), "Patient leakage between train and val!"
