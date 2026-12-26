@@ -1,3 +1,5 @@
+> **Status:** in development. Repository contains the AI module structure (preprocessing, segmentation, tracking, measurements, training), a FastAPI backend with Alembic migrations, and a React/TypeScript frontend. The roadmap below describes planned phases; not all are complete, and this is a research/learning project, not a medical device.
+
 # 🧬 Fetalytics
 
 ## AI-Assisted Fetal Ultrasound Video Analysis
