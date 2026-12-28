@@ -6,6 +6,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from AI.training.preflight import TrainingEnvironmentError, check_training_environment
 from AI.training.trainer import run_reproducible_training_and_evaluation
 from Backend.app.core.config import settings
 from Backend.app.core.database import SessionLocal, engine
@@ -35,8 +36,28 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Activate checkpoint for production inference (default: False until evaluation is reviewed)",
     )
+    parser.add_argument(
+        "--allow-cpu",
+        action="store_true",
+        help="EXPLICIT override: allow CPU training (not recommended on low-memory laptops; see TRAINING.md)",
+    )
+    parser.add_argument(
+        "--allow-low-memory",
+        action="store_true",
+        help="EXPLICIT override: allow training below the RAM safety thresholds",
+    )
 
     args = parser.parse_args(argv)
+    try:
+        resolved_device = check_training_environment(
+            args.device,
+            allow_cpu=args.allow_cpu,
+            allow_low_memory=args.allow_low_memory,
+        )
+    except TrainingEnvironmentError as exc:
+        print(f"[BLOCKED] {exc}", file=sys.stderr)
+        return 2
+
     run_schema_migrations(engine)
 
     db = SessionLocal()
@@ -48,11 +69,13 @@ def main(argv: list[str] | None = None) -> int:
             learning_rate=args.lr,
             seed=args.seed,
             image_size=args.image_size,
-            device_name=args.device,
+            device_name=resolved_device,
             output_dir=args.output_dir,
             upload_to_b2=(not args.no_b2_upload),
             activate_for_production=bool(args.activate_for_production),
             early_stopping_patience=args.patience,
+            allow_cpu=args.allow_cpu,
+            allow_low_memory=args.allow_low_memory,
             db=db,
         )
         print("=" * 65)

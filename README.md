@@ -44,6 +44,7 @@ docs/              Setup and deployment notes
 - Inference requires an explicit trained checkpoint at `AI/models/weights/fetal_head_unet_best.pt` (or a path passed to the CLI). If the checkpoint is missing or invalid, inference fails with a clear error and produces no contours or measurements. Untrained weights are never used.
 - CORS is restricted to configured localhost frontend origins.
 - Model checkpoints, datasets, dataset caches, and sample ultrasound images are not distributed in this repository. Sample images are not redistributed; any local samples remain subject to their original source and licence terms.
+- Training is cloud-only: `AI/training/preflight.py` blocks CPU and low-memory local training by default. Use the free Colab T4 workflow in [TRAINING.md](TRAINING.md) and never extract or load `train.zip` for the Phase 3 340-case cohort.
 
 ## Development Status
 

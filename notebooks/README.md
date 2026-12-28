@@ -1,52 +1,29 @@
-# ☁️ Fetalytics Free Cloud GPU Training Guide
+# Fetalytics Cloud Training Notebook
 
-This guide explains how to train the **Fetalytics FetalHeadUNet-v2.0** model completely in the cloud for **free** on high-performance GPUs, without straining your laptop CPU or battery.
+The authoritative step-by-step guide is [`../TRAINING.md`](../TRAINING.md). Use it with [`Fetalytics_Cloud_Training_Colab.ipynb`](Fetalytics_Cloud_Training_Colab.ipynb).
 
----
+## Quick Start (Colab T4 GPU)
 
-## 🚀 Option 1: Google Colab (Recommended — 100% Free)
+1. Upload `val.zip` and `test.zip` from IUGC2024 DatasetV3 to Google Drive at `/MyDrive/Fetalytics_Data/`. Do **not** upload `train.zip`; Phase 3 uses the 143-subject `val` + `test` cohort only.
+2. Open `Fetalytics_Cloud_Training_Colab.ipynb` in Google Colab.
+3. Select **Runtime > Change runtime type > T4 GPU**, then save.
+4. Optionally add B2/Neon credentials in **Colab Secrets** (`B2_KEY_ID`, `B2_APPLICATION_KEY`, `B2_ENDPOINT_URL`, `B2_BUCKET_NAME`, `B2_REGION_NAME`, `DATABASE_URL`). Never hardcode secrets in the notebook.
+5. Select **Runtime > Run all**. The notebook hard-fails on CPU, mounts Drive, extracts only `val.zip` / `test.zip`, audits the dataset, runs `AI/training/train_cloud.py`, and downloads the trained checkpoint bundle.
 
-Google Colab provides a free **Nvidia T4 GPU (16 GB VRAM)** that trains the 340 ultrasound cases in **~2 to 3 minutes** (compared to 45–60+ minutes on a laptop CPU).
+## Important
 
-### Steps:
-1. Open [Google Colab](https://colab.research.google.com/).
-2. Click **Upload** and select [`Fetalytics_Cloud_Training_Colab.ipynb`](file:///c:/Users/MSI/OneDrive/Documents/Fetalytics/notebooks/Fetalytics_Cloud_Training_Colab.ipynb) (or open directly from your GitHub repository).
-3. In Colab, enable the GPU:
-   - Go to **Runtime** > **Change runtime type**.
-   - Under *Hardware accelerator*, select **T4 GPU** (Free tier).
-   - Click **Save**.
-4. Check your Backblaze B2 & Neon database credentials in **Step 3** of the notebook.
-5. Click **Runtime** > **Run all** (or `Ctrl + F9`).
+- Local training is deliberately blocked by `AI/training/preflight.py` (CPU and low-memory hosts fail closed). Do not pass `--allow-cpu` / `--allow-low-memory` on the 8 GB laptop.
+- Expected output: `FetalHeadUNet-v2.0-seed42.pt`, `training_evaluation_report.json`, and diagnostic sheets, saved under `/MyDrive/Fetalytics_Models/` and offered as a ZIP download.
+- Training in Colab does not activate the checkpoint for production inference. Review the report, then place the checkpoint at `AI/models/weights/FetalHeadUNet-v2.0-seed42.pt` and follow `TRAINING.md` for optional activation.
 
-### What Happens Automatically:
-- Fast download of `val.zip` and `test.zip` directly from your Backblaze B2 bucket (`fetalytics-videos`) into Colab's fast NVMe scratch disk.
-- Extracts and verifies 340 ultrasound video and mask pairs.
-- Partitions into 100 training, 21 validation, and 22 held-out test subjects (zero patient data leakage).
-- Trains `FetalHeadUNet-v2.0` on the Nvidia T4 GPU in ~2 minutes with Cosine Annealing and balanced multi-class Dice loss.
-- Evaluates strictly on the held-out test split (computes Dice, IoU, 95% Bootstrap CI, Sensitivity, Specificity).
-- Uploads the trained `.pt` checkpoint to Backblaze B2 (`fetalytics-videos/models/...`).
-- Registers the `TrainingRun` and `ModelVersion` in your Neon PostgreSQL database.
-- Renders the diagnostic overlay comparison sheets directly in your browser.
+## Other Cloud Terminals
 
----
-
-## ⚡ Option 2: Kaggle Notebooks (30 Free GPU Hours / Week)
-
-If you prefer Kaggle:
-1. Go to [kaggle.com/code](https://www.kaggle.com/code) and click **New Notebook**.
-2. In the right sidebar under **Settings**:
-   - Turn **Internet** ON.
-   - Set **Accelerator** to **GPU T4 x2** or **GPU P100**.
-3. Upload `notebooks/Fetalytics_Cloud_Training_Colab.ipynb` (File > Import Notebook).
-4. Run all cells.
-
----
-
-## 💻 Standalone Cloud Script: `AI/training/train_cloud.py`
-
-If you are using an SSH terminal or custom cloud instance (e.g., Paperspace, Lightning AI, AWS/GCP instance):
+On a GPU cloud instance, install the repo dependencies (keep a CUDA-enabled PyTorch build) and run:
 
 ```bash
-python AI/training/train_cloud.py --epochs 12 --batch-size 16 --lr 0.003 --seed 42 --patience 4
+python AI/training/train_cloud.py \
+  --data-path "/path/to/folder/with/val.zip/and/test.zip" \
+  --epochs 12 --batch-size 16 --lr 0.003 --seed 42 --patience 4
 ```
 
+See [`../TRAINING.md`](../TRAINING.md) for the manual command, audit command, download instructions, root-cause notes, and troubleshooting.

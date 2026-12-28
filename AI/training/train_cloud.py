@@ -7,9 +7,8 @@ uploads the checkpoint to Backblaze B2, and registers in Neon PostgreSQL.
 """
 
 import argparse
-import os
+import shutil
 import sys
-import zipfile
 from pathlib import Path
 from typing import Optional
 
@@ -18,13 +17,23 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 import torch
+from sqlalchemy import text as sql_text
 
 from AI.datasets.ingestion import DatasetIngestionPipeline
+from AI.training.audit_data import audit_extracted_dataset
+from AI.training.preflight import TrainingEnvironmentError, check_training_environment
 from AI.training.trainer import run_reproducible_training_and_evaluation
 from Backend.app.core.config import settings
 from Backend.app.core.database import SessionLocal, engine
 from Backend.app.core.migrations import run_schema_migrations
 from Backend.app.services.b2_storage import B2StorageService, safe_inspect_and_extract_zip
+
+
+def _is_train_archive(filename: str) -> bool:
+    """Return True for the huge separate `train.zip` partitions, which Phase 3 never uses."""
+    stem = Path(filename).stem.lower().replace("-", "_").replace(" ", "_")
+    tokens = set(stem.split("_"))
+    return bool({"train", "training"} & tokens) or stem.startswith("train")
 
 
 def verify_gpu_environment() -> str:
@@ -40,24 +49,27 @@ def verify_gpu_environment() -> str:
         print(f"  [+] CUDA Version:               {torch.version.cuda}")
         return "cuda"
     else:
-        print("  [!] WARNING: No CUDA GPU detected. Running on CPU (slower).")
+        print("  [!] WARNING: No CUDA GPU detected. CPU training is blocked unless explicitly overridden.")
         print("      In Google Colab, go to: Runtime > Change runtime type > T4 GPU")
         return "cpu"
 
 
 def extract_all_nested_zips(target_dir: Path, max_depth: int = 3) -> None:
-    """Recursively unpack any nested zip files (e.g. val.zip, test.zip inside DatasetV3.zip)."""
+    """Safely unpack nested val/test zips while skipping the unused train.zip cohort."""
     for depth in range(max_depth):
-        inner_zips = [z for z in target_dir.rglob("*.zip") if z.is_file() and z.stat().st_size > 1000]
+        all_zips = [z for z in target_dir.rglob("*.zip") if z.is_file() and z.stat().st_size > 1000]
+        skipped = [z for z in all_zips if _is_train_archive(z.name)]
+        for zf in skipped:
+            print(f"  [*] Skipping unused training archive: {zf.name} (Phase 3 uses val+test only)", flush=True)
+        inner_zips = [z for z in all_zips if not _is_train_archive(z.name)]
         if not inner_zips:
             break
         print(f"  [*] Found {len(inner_zips)} archive(s) to unpack (depth {depth+1}): {[z.name for z in inner_zips]}", flush=True)
         for zf in inner_zips:
-            print(f"  [*] Unpacking archive: {zf.name} ({zf.stat().st_size / 1e6:.1f} MB)...", flush=True)
+            print(f"  [*] Unpacking archive safely: {zf.name} ({zf.stat().st_size / 1e6:.1f} MB)...", flush=True)
             try:
-                with zipfile.ZipFile(zf, "r") as z:
-                    z.extractall(target_dir)
-                zf.unlink()  # Remove zip to free disk space
+                safe_inspect_and_extract_zip(zf, target_dir)
+                zf.unlink()
                 print(f"  [+] Unpacked {zf.name} successfully.", flush=True)
             except Exception as e:
                 print(f"  [!] Notice unpacking {zf.name}: {e}")
@@ -84,13 +96,13 @@ def auto_discover_drive_dataset(target_extract_dir: Path) -> Optional[Path]:
             if not cand_zips:
                 cand_zips = [
                     z for z in root.rglob("*.zip")
-                    if any(k in z.name.lower() for k in ("val", "test", "train", "fetal", "iugc"))
+                    if any(k in z.name.lower() for k in ("val", "test", "fetal", "iugc"))
                 ]
+            cand_zips = [z for z in cand_zips if not _is_train_archive(z.name)]
             if cand_zips:
                 for sz in cand_zips:
-                    print(f"  [*] Extracting found Drive zip: {sz}...", flush=True)
-                    with zipfile.ZipFile(sz, "r") as z:
-                        z.extractall(target_extract_dir)
+                    print(f"  [*] Extracting found Drive zip safely: {sz}...", flush=True)
+                    safe_inspect_and_extract_zip(sz, target_extract_dir)
                 extract_all_nested_zips(target_extract_dir)
                 return target_extract_dir
         except Exception as e:
@@ -138,11 +150,15 @@ def auto_discover_drive_dataset(target_extract_dir: Path) -> Optional[Path]:
             ).execute()
             items.extend(sub_res.get("files", []))
 
-        # Deduplicate by file id
+        # Deduplicate by file id and skip the huge unused training partition
         seen_ids = set()
         zip_items = []
         for it in items:
-            if it["id"] not in seen_ids and it["name"].lower().endswith(".zip"):
+            if (
+                it["id"] not in seen_ids
+                and it["name"].lower().endswith(".zip")
+                and not _is_train_archive(it["name"])
+            ):
                 seen_ids.add(it["id"])
                 zip_items.append(it)
 
@@ -163,9 +179,8 @@ def auto_discover_drive_dataset(target_extract_dir: Path) -> Optional[Path]:
                     done = False
                     while not done:
                         status, done = downloader.next_chunk()
-                print(f"  [*] Extracting {dest_zip.name}...", flush=True)
-                with zipfile.ZipFile(dest_zip, "r") as z:
-                    z.extractall(target_extract_dir)
+                print(f"  [*] Extracting {dest_zip.name} safely...", flush=True)
+                safe_inspect_and_extract_zip(dest_zip, target_extract_dir)
                 dest_zip.unlink()
             extract_all_nested_zips(target_extract_dir)
             return target_extract_dir
@@ -203,25 +218,34 @@ def ensure_cloud_dataset(
     # 1. Check if user passed an explicit --data-path
     if drive_path:
         cand = Path(drive_path)
-        if cand.exists():
-            print(f"  [+] Using specified dataset path: {cand}")
-            if cand.is_file() and cand.suffix.lower() == ".zip":
-                print(f"  [*] Extracting specified ZIP archive {cand.name}...", flush=True)
-                safe_inspect_and_extract_zip(cand, extracted_dir)
+        if not cand.exists():
+            raise RuntimeError(f"--data-path does not exist: {cand}")
+        print(f"  [+] Using specified dataset path: {cand}")
+        if cand.is_file() and cand.suffix.lower() == ".zip":
+            if _is_train_archive(cand.name):
+                raise RuntimeError(
+                    f"Refusing to extract {cand.name}: Phase 3 uses val.zip and test.zip only, not train.zip."
+                )
+            print(f"  [*] Extracting specified ZIP archive {cand.name} safely...", flush=True)
+            safe_inspect_and_extract_zip(cand, extracted_dir)
+            extract_all_nested_zips(extracted_dir)
+        elif cand.is_dir():
+            if (cand / "val" / "videos").exists() or (cand / "videos").exists():
+                return cand
+            zip_files = [zf for zf in sorted(cand.glob("*.zip")) if not _is_train_archive(zf.name)]
+            if zip_files:
+                for zf in zip_files:
+                    print(f"  [*] Extracting zip inside folder safely: {zf.name}...", flush=True)
+                    safe_inspect_and_extract_zip(zf, extracted_dir)
                 extract_all_nested_zips(extracted_dir)
-            elif cand.is_dir():
-                zip_files = list(cand.glob("*.zip"))
-                if zip_files:
-                    for zf in zip_files:
-                        print(f"  [*] Extracting zip inside folder: {zf.name}...", flush=True)
-                        safe_inspect_and_extract_zip(zf, extracted_dir)
-                    extract_all_nested_zips(extracted_dir)
-                if (cand / "videos").exists() or (cand / "val" / "videos").exists():
-                    return cand
+            elif (cand / "val").exists() or (cand / "test").exists():
+                return cand
+        else:
+            raise RuntimeError(f"--data-path must be a directory or .zip file: {cand}")
 
     # 2. Check if already extracted locally or pre-extracted keyframes cache is present
     cache_pt = PROJECT_ROOT / "AI" / "datasets" / "iugc_340_keyframes_cache.pt"
-    if cache_pt.exists():
+    if cache_pt.exists() and cache_pt.stat().st_size > 1_000_000:
         print(f"  [+] Pre-extracted 340 ultrasound keyframes cache ready: {cache_pt.name}")
         return extracted_dir
 
@@ -280,6 +304,21 @@ def ensure_cloud_dataset(
                 if sub_vids > 0:
                     print(f"  [+] Found extracted dataset in subfolder: {sub} ({sub_vids} cases)")
                     return sub
+        raise RuntimeError(
+            "No ultrasound dataset found. Upload val.zip and test.zip to Google Drive "
+            "(e.g. /content/drive/MyDrive/Fetalytics_Data/) and pass --data-path, or configure "
+            "B2 credentials. Do not upload/extract train.zip. See TRAINING.md."
+        )
+
+    if flat_count == 0 and (val_count == 0 or test_count == 0):
+        raise RuntimeError(
+            f"Incomplete dataset: found val={val_count} and test={test_count} videos. "
+            "Both val.zip and test.zip are required. See TRAINING.md."
+        )
+    if flat_count == 0 and (val_count != 40 or test_count != 300):
+        print(
+            f"  [!] Warning: expected 40 val and 300 test videos, found val={val_count}, test={test_count}."
+        )
 
     print(f"  [+] Total Ultrasound Cases Located: {total_found}")
     return extracted_dir
@@ -295,9 +334,32 @@ def main() -> int:
     parser.add_argument("--patience", type=int, default=4, help="Early stopping patience (default: 4)")
     parser.add_argument("--no-b2-upload", action="store_true", help="Skip uploading artifact to Backblaze B2")
     parser.add_argument("--activate-for-production", action="store_true", help="Set active flag on model version")
+    parser.add_argument(
+        "--allow-cpu",
+        action="store_true",
+        help="EXPLICIT override: allow CPU training (not recommended; see TRAINING.md)",
+    )
+    parser.add_argument(
+        "--allow-low-memory",
+        action="store_true",
+        help="EXPLICIT override: allow training below the RAM safety thresholds",
+    )
     args = parser.parse_args()
 
+    print("=" * 70)
+    print("  FETALYTICS CLOUD TRAINING PREFLIGHT")
+    print("=" * 70)
     dev_type = verify_gpu_environment()
+    try:
+        resolved_device = check_training_environment(
+            dev_type,
+            allow_cpu=args.allow_cpu,
+            allow_low_memory=args.allow_low_memory,
+        )
+    except TrainingEnvironmentError as exc:
+        print(f"  [BLOCKED] {exc}", file=sys.stderr)
+        return 2
+
     extracted_root = settings.TEMP_STORAGE_DIR / "DatasetV3" / "extracted"
 
     final_data_root = ensure_cloud_dataset(
@@ -306,8 +368,21 @@ def main() -> int:
         bucket_name=settings.B2_BUCKET_NAME,
     )
 
+    if (final_data_root / "val").exists() or (final_data_root / "test").exists():
+        audit = audit_extracted_dataset(final_data_root)
+        totals = audit.get("totals", {})
+        print(
+            f"  [Audit] pairs={totals.get('valid_pairs')} "
+            f"nsp={totals.get('nsp_videos')} subjects={totals.get('subjects')} "
+            f"splits={totals.get('split_subjects')} "
+            f"class_fractions={audit.get('class_fractions')}",
+            flush=True,
+        )
+        if audit.get("issues"):
+            raise RuntimeError("Dataset audit failed: " + "; ".join(audit["issues"]))
+
     print("\n" + "=" * 70)
-    print(f"  STARTING REPRODUCIBLE TRAINING & HELD-OUT EVALUATION ON {dev_type.upper()}")
+    print(f"  STARTING REPRODUCIBLE TRAINING & HELD-OUT EVALUATION ON {resolved_device.upper()}")
     print("=" * 70)
 
     try:
@@ -318,24 +393,34 @@ def main() -> int:
     db = None
     try:
         db = SessionLocal()
-        db.execute(torch.text("SELECT 1") if hasattr(torch, "text") else "SELECT 1")
-    except Exception:
+        db.execute(sql_text("SELECT 1"))
+    except Exception as e:
+        print(f"  [*] Database unavailable ({e}); continuing without DB registration.")
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
         db = None
 
-    report = run_reproducible_training_and_evaluation(
-        extracted_root=final_data_root,
-        epochs=args.epochs,
-        batch_size=args.batch_size,
-        learning_rate=args.lr,
-        seed=args.seed,
-        upload_to_b2=(not args.no_b2_upload),
-        activate_for_production=bool(args.activate_for_production),
-        early_stopping_patience=args.patience,
-        db=db,
-    )
-
-    if db is not None:
-        db.close()
+    try:
+        report = run_reproducible_training_and_evaluation(
+            extracted_root=final_data_root,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            learning_rate=args.lr,
+            seed=args.seed,
+            device_name=resolved_device,
+            upload_to_b2=(not args.no_b2_upload),
+            activate_for_production=bool(args.activate_for_production),
+            early_stopping_patience=args.patience,
+            allow_cpu=args.allow_cpu,
+            allow_low_memory=args.allow_low_memory,
+            db=db,
+        )
+    finally:
+        if db is not None:
+            db.close()
 
     seg = report["evaluation_metrics"]["segmentation"]
     cls_m = report["evaluation_metrics"]["standard_plane_classification"]
@@ -360,12 +445,16 @@ def main() -> int:
     ckpt_path = Path(report.get("checkpoint_path", PROJECT_ROOT / "AI" / "models" / "weights" / f"{report['version_tag']}.pt"))
     drive_models_dir = Path("/content/drive/MyDrive/Fetalytics_Models")
     if Path("/content/drive/MyDrive").exists() and ckpt_path.exists():
-        import shutil
         drive_models_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ckpt_path, drive_models_dir / ckpt_path.name)
         report_json = PROJECT_ROOT / "results" / "reports" / "training_evaluation_report.json"
         if report_json.exists():
             shutil.copy2(report_json, drive_models_dir / report_json.name)
+        diag_dir = PROJECT_ROOT / "results" / "diagnostics"
+        if diag_dir.exists():
+            for artifact in diag_dir.glob("*"):
+                if artifact.is_file():
+                    shutil.copy2(artifact, drive_models_dir / artifact.name)
         print(f"  [+] Saved trained checkpoint to Google Drive: {drive_models_dir / ckpt_path.name}")
 
     return 0

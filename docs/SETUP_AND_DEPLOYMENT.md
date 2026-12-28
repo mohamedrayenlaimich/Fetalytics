@@ -52,13 +52,20 @@ To inspect and ingest an authorized dataset from Backblaze B2 (`fetalytics-video
 
 ## 4. Reproducible Model Training & Held-Out Evaluation
 
-Train `FetalHeadUNet` with deterministic random seeds, subject-level train/val/test separation, baseline Otsu/Ellipse comparison, B2 artifact upload, and PostgreSQL `TrainingRun` / `ModelVersion` registration:
+**Do not train locally on the 8 GB laptop.** Training must run on a cloud GPU (Google Colab T4); follow [`TRAINING.md`](../TRAINING.md) for the exact dataset upload, notebook, download, and verification steps. The training entry points fail closed on CPU and low-memory hosts via `AI/training/preflight.py`.
 
-```powershell
-python AI/training/cli.py --epochs 16 --batch-size 8 --seed 42
+On a GPU cloud instance, the Phase 3 flow is:
+
+```bash
+python AI/training/train_cloud.py --data-path "/content/drive/MyDrive/Fetalytics_Data" --epochs 12 --batch-size 16 --lr 0.003 --seed 42 --patience 4
 ```
 
-Evaluation reports (Dice, IoU, 95% bootstrap confidence intervals, MAE/RMSE, Bland-Altman agreement, Standard-Plane sensitivity/specificity/F1/Brier score, and subgroup analyses) are saved to `results/reports/training_evaluation_report.json`.
+It uses only the `val.zip` + `test.zip` cohort (143 subjects, 340 segmented pairs, 300 NSP frames, 100/21/22 patient split), ignores `train.zip`, audits masks/leakage before training, and saves evaluation reports (Dice, IoU, 95% bootstrap confidence intervals, MAE/RMSE, Bland-Altman agreement, Standard-Plane sensitivity/specificity/F1/Brier score, and subgroup analyses) to `results/reports/training_evaluation_report.json`. Lightweight local checks (no training) are:
+
+```powershell
+.venv-run\Scripts\python.exe AI/training/audit_data.py --extracted-dir tmp_ingest\DatasetV3\extracted --verify-cache
+.venv-run\Scripts\python.exe -m pytest tests/test_phase3_training_safety.py -q
+```
 
 ---
 
@@ -148,14 +155,14 @@ Open `http://127.0.0.1:5173`. The frontend calls `http://127.0.0.1:8000/api/v1` 
 
 ### Training configuration
 
-The existing training pipeline exposes dataset, epochs, batch size, learning rate, image size, device, output directory, and seed. It requires the authorized extracted dataset and segmentation labels; training was not run as part of local application verification.
+Training is intentionally blocked by default on this local machine (CPU-only torch and 8 GB RAM). Use a Colab T4 GPU and follow [`TRAINING.md`](../TRAINING.md). Do not pass `--allow-cpu` or `--allow-low-memory` on the laptop.
+
+The training CLI exposes dataset, epochs, batch size, learning rate, image size, device, output directory, and seed, and validates the host before starting. Image size must be at least 64 and divisible by 16. A newly trained checkpoint is never used for production inference unless you explicitly pass `--activate-for-production` (or run `AI/training/activate_v2.py`) after reviewing its held-out evaluation. Lightweight local data audit only:
 
 ```powershell
 cd C:\Users\MSI\OneDrive\Documents\Fetalytics
-& .\.venv\Scripts\python.exe AI\training\cli.py --extracted-dir tmp_ingest\DatasetV3\extracted --epochs 16 --batch-size 8 --lr 0.003 --image-size 256 --device auto --output-dir results\training --seed 42 --no-b2-upload
+& .\.venv-run\Scripts\python.exe AI\training\audit_data.py --extracted-dir tmp_ingest\DatasetV3\extracted --verify-cache
 ```
-
-`--device` accepts `auto`, `cpu`, or `cuda`; an unavailable requested CUDA device fails with a clear error. Image size must be at least 64 and divisible by 16. Training checkpoints and reports go under the selected output directory. A newly trained checkpoint is not used for inference unless you explicitly pass `--activate-for-production` after reviewing its held-out evaluation.
 
 ## 9. Local application walkthrough
 

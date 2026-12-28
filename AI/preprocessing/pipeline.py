@@ -171,7 +171,7 @@ def encode_segmentation_mask(
         (target_size[1], target_size[0]),
         interpolation=cv2.INTER_NEAREST,
     )
-    classes = np.zeros_like(resized, dtype=np.int64)
+    classes = np.zeros_like(resized, dtype=np.uint8)
     classes[(resized >= 80) & (resized < 190)] = 1  # Class 1: Pubic Symphysis (PS)
     classes[resized >= 190] = 2  # Class 2: Fetal Head (FH)
     return classes

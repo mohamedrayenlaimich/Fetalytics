@@ -30,6 +30,7 @@ from AI.preprocessing.pipeline import (
     preprocess_ultrasound_image,
 )
 from AI.segmentation.unet import FetalHeadUNet, StandardPlaneClassifier
+from AI.training.preflight import check_training_environment
 from Backend.app.core.config import BASE_DIR, settings
 from Backend.app.models import Dataset, ModelVersion, TrainingRun
 from Backend.app.services.b2_storage import B2StorageService, compute_file_sha256
@@ -52,7 +53,7 @@ class TrainingSample:
     video_name: str
     frame_index: int
     image_bgr: np.ndarray
-    mask_classes: Optional[np.ndarray]  # (H, W) int64 in {0, 1, 2}, None if classification-only frame
+    mask_classes: Optional[np.ndarray]  # (H, W) uint8 class IDs in {0, 1, 2}, None if classification-only frame
     is_standard_plane: int  # 1 for SP, 0 for NSP
     gt_biometry: Dict[str, float] = field(default_factory=dict)
     quality_score: float = 75.0
@@ -420,25 +421,25 @@ def load_iugc_samples_from_extracted_dir(
     """
     Load paired IUGC2024 samples with strict patient-level separation across train, val,
     and a completely held-out test set.
-    - If both `extracted_root/test` (2020/2021 patient studies) and `extracted_root/val`
-      (test_1..test_40 cohort) exist, `train` and `val` are partitioned by patient study ID
-      from `extracted_root/test` plus the 28 training subjects of `extracted_root/val`,
-      while the 12 held-out subjects (`val_6 + test_6`) in `extracted_root/val` AND
-      held-out patient studies from `extracted_root/test` are strictly isolated in `test`
-      (never seen during training or validation checkpoint selection!).
+
+    Phase 3 uses the `val` (40 labeled subjects) and `test` (300 labeled videos from 103
+    subjects) subsets only: 143 unique subjects, 340 segmented pairs, 300 NSP frames.
+    An optional `extracted_root/train` directory is intentionally ignored because it is a
+    much larger separate cohort and would change the validated split and exhaust memory.
+    Within each used subset directory, subjects are deterministically partitioned
+    70/15/15 and combined, yielding 100 train / 21 val / 22 held-out test subjects.
     """
     val_dir = extracted_root / "val"
     test_dir = extracted_root / "test"
-    train_dir = extracted_root / "train"
 
     splits: Dict[str, List[TrainingSample]] = {"train": [], "val": [], "test": []}
     split_subjects: Dict[str, List[str]] = {"train": [], "val": [], "test": []}
 
-    # Discover any subset subdirectories (val, test, train) or flat root
+    # Discover the Phase 3 subset directories (val, test) or flat root; ignore `train/`.
     target_dirs = []
     if (extracted_root / "videos").exists():
         target_dirs.append(extracted_root)
-    for d in (val_dir, test_dir, train_dir):
+    for d in (val_dir, test_dir):
         if d.exists() and d not in target_dirs:
             target_dirs.append(d)
 
@@ -463,10 +464,18 @@ def load_iugc_samples_from_extracted_dir(
             for item in raw_list:
                 img_arr = np.frombuffer(item["img_png"], dtype=np.uint8)
                 image_bgr = cv2.imdecode(img_arr, cv2.IMREAD_COLOR)
+                if image_bgr is None:
+                    raise RuntimeError(
+                        f"Corrupt cached image for {item.get('video_name')} (frame {item.get('frame_index')})."
+                    )
                 mask_cls = None
                 if item["mask_png"] is not None:
                     m_arr = np.frombuffer(item["mask_png"], dtype=np.uint8)
                     mask_cls = cv2.imdecode(m_arr, cv2.IMREAD_UNCHANGED)
+                    if mask_cls is None:
+                        raise RuntimeError(
+                            f"Corrupt cached mask for {item.get('video_name')} (frame {item.get('frame_index')})."
+                        )
                 splits[sp_name].append(
                     TrainingSample(
                         subject_id=item["subject_id"],
@@ -492,6 +501,12 @@ def load_iugc_samples_from_extracted_dir(
             subj_to_splits.setdefault(s.subject_id, set()).add(sp_name)
     assert not verify_no_subject_leakage(subj_to_splits), "Subject leakage detected across splits!"
 
+    if total_loaded == 0 and not any(splits.values()):
+        raise RuntimeError(
+            f"No dataset samples found under {extracted_root} and no keyframe cache at {cache_path}. "
+            "Download/upload val.zip and test.zip as described in TRAINING.md."
+        )
+
     return splits, split_subjects
 
 
@@ -516,6 +531,8 @@ def run_reproducible_training_and_evaluation(
     upload_to_b2: bool = True,
     activate_for_production: bool = False,
     early_stopping_patience: int = 4,
+    allow_cpu: bool = False,
+    allow_low_memory: bool = False,
     db: Optional[Session] = None,
 ) -> Dict[str, Any]:
     """
@@ -530,11 +547,11 @@ def run_reproducible_training_and_evaluation(
     """
     if image_size < 64 or image_size % 16 != 0:
         raise ValueError("image_size must be at least 64 and divisible by 16.")
-    requested_device = device_name.strip().lower()
-    if requested_device not in {"auto", "cpu", "cuda"}:
-        raise ValueError("device_name must be one of: auto, cpu, cuda.")
-    if requested_device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA was requested, but no CUDA-capable PyTorch device is available.")
+    resolved_device = check_training_environment(
+        device_name,
+        allow_cpu=allow_cpu,
+        allow_low_memory=allow_low_memory,
+    )
 
     set_reproducible_seed(seed)
     pre_cfg = PreprocessingConfig(target_height=image_size, target_width=image_size)
@@ -544,9 +561,21 @@ def run_reproducible_training_and_evaluation(
         seed=seed,
     )
 
+    if not all(splits[sp] for sp in ("train", "val", "test")):
+        raise RuntimeError(
+            "Train, validation, and held-out test splits must all be non-empty; got "
+            f"train={len(splits['train'])}, val={len(splits['val'])}, test={len(splits['test'])}. "
+            "Use the val.zip + test.zip dataset described in TRAINING.md."
+        )
+
     seg_train_samples = [s for s in splits["train"] if s.mask_classes is not None]
     seg_val_samples = [s for s in splits["val"] if s.mask_classes is not None]
     seg_test_samples = [s for s in splits["test"] if s.mask_classes is not None]
+    if not (seg_train_samples and seg_val_samples and seg_test_samples):
+        raise RuntimeError(
+            "Segmented train/val/held-out test splits must all be non-empty; got "
+            f"train={len(seg_train_samples)}, val={len(seg_val_samples)}, test={len(seg_test_samples)}."
+        )
 
     print(
         f"[Split Summary] Segmented pairs -> train={len(seg_train_samples)} ({len(split_subjects['train'])} patients), "
@@ -558,14 +587,17 @@ def run_reproducible_training_and_evaluation(
     train_seg_ds = UltrasoundMultiTaskDataset(seg_train_samples, pre_cfg, augment=True, seed=seed)
     val_seg_ds = UltrasoundMultiTaskDataset(seg_val_samples, pre_cfg, augment=False, seed=seed)
 
-    train_seg_loader = DataLoader(train_seg_ds, batch_size=batch_size, shuffle=True)
-    val_seg_loader = DataLoader(val_seg_ds, batch_size=batch_size, shuffle=False)
-
-    device = torch.device(
-        "cuda" if requested_device == "auto" and torch.cuda.is_available()
-        else "cpu" if requested_device == "auto"
-        else requested_device
+    train_seg_loader = DataLoader(
+        train_seg_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=0,
+        generator=torch.Generator().manual_seed(seed),
     )
+    val_seg_loader = DataLoader(val_seg_ds, batch_size=batch_size, shuffle=False, num_workers=0)
+
+    device = torch.device(resolved_device)
+    print(f"[Device] Using {resolved_device}", flush=True)
 
     # --------------------------------------------------------------------------
     # A. Train Improved FetalHeadUNet-v2.0 (4-stage context U-Net + coordinate priors)
@@ -741,8 +773,14 @@ def run_reproducible_training_and_evaluation(
     plane_clf = StandardPlaneClassifier(in_channels=1, base_filters=16).to(device)
     clf_train_ds = UltrasoundMultiTaskDataset(splits["train"], pre_cfg, augment=True, seed=seed)
     clf_val_ds = UltrasoundMultiTaskDataset(splits["val"], pre_cfg, augment=False, seed=seed)
-    clf_train_loader = DataLoader(clf_train_ds, batch_size=batch_size, shuffle=True)
-    clf_val_loader = DataLoader(clf_val_ds, batch_size=batch_size, shuffle=False)
+    clf_train_loader = DataLoader(
+        clf_train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=0,
+        generator=torch.Generator().manual_seed(seed + 1),
+    )
+    clf_val_loader = DataLoader(clf_val_ds, batch_size=batch_size, shuffle=False, num_workers=0)
     clf_opt = torch.optim.AdamW(plane_clf.parameters(), lr=2e-3, weight_decay=1e-4)
     bce_loss_fn = nn.BCEWithLogitsLoss()
 
@@ -789,8 +827,10 @@ def run_reproducible_training_and_evaluation(
         "best_epoch": best_epoch,
         "best_val_dice": round(best_val_score, 4),
         "preprocessing_config": pre_cfg.to_dict(),
-        "model_state_dict": model.state_dict(),
-        "plane_classifier_state_dict": plane_clf.state_dict(),
+        "model_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+        "plane_classifier_state_dict": {
+            k: v.detach().cpu() for k, v in plane_clf.state_dict().items()
+        },
     }
     torch.save(ckpt_payload, str(v2_ckpt_path))
     if activate_for_production:
@@ -1069,78 +1109,82 @@ def run_reproducible_training_and_evaluation(
     completed_at = datetime.utcnow()
 
     if db is not None:
-        ds_obj = db.query(Dataset).filter(Dataset.name == "IUGC2024-Fetal-Ultrasound-V3").first()
-        tr_run = TrainingRun(
-            dataset_id=ds_obj.id if ds_obj else None,
-            dataset_version=ds_obj.version if ds_obj else "3.0.0",
-            task_name="fetal_head_segmentation_and_plane_classification",
-            architecture="FetalHeadUNet-v2",
-            random_seed=seed,
-            hyperparameters={
-                "epochs": epochs,
-                "batch_size": batch_size,
-                "learning_rate": learning_rate,
-                "optimizer": "AdamW",
-                "loss": "0.45*WeightedCE + 0.50*PerClassBalancedDice + 0.05*PlaneAux",
-            },
-            preprocessing_config=pre_cfg.to_dict(),
-            split_manifest=split_subjects,
-            status="completed",
-            epochs_completed=len(history),
-            best_val_metric=round(best_val_score, 4),
-            training_history=history,
-            evaluation_metrics=evaluation_metrics,
-            subgroup_metrics=subgroup_metrics,
-            started_at=started_at,
-            completed_at=completed_at,
-        )
-        db.add(tr_run)
-        db.flush()
-
-        # Do NOT activate v2.0 for production inference unless activate_for_production=True
-        if activate_for_production:
-            for old_mv in db.query(ModelVersion).filter(ModelVersion.version_tag != v2_version_tag).all():
-                old_mv.is_active = False
-
-        existing_mv = db.query(ModelVersion).filter(ModelVersion.version_tag == v2_version_tag).first()
-        if existing_mv:
-            existing_mv.training_run_id = tr_run.id
-            existing_mv.b2_artifact_key = b2_artifact_key
-            existing_mv.local_artifact_path = str(v2_ckpt_path)
-            existing_mv.artifact_sha256 = artifact_sha256
-            existing_mv.artifact_size_bytes = artifact_size
-            existing_mv.preprocessing_config = pre_cfg.to_dict()
-            existing_mv.evaluation_summary = evaluation_metrics
-            existing_mv.confidence_intervals = {
-                "fetal_head_dice_ci95": v2_fh_summary["dice_ci95"],
-                "pubic_symphysis_dice_ci95": v2_ps_summary["dice_ci95"],
-            }
-            existing_mv.limitations_notes = subgroup_metrics["clinical_limitations"]
-            existing_mv.is_active = bool(activate_for_production)
-        else:
-            mv = ModelVersion(
-                training_run_id=tr_run.id,
-                model_name="Fetalytics-HeadSeg-UNet-v2",
-                version_tag=v2_version_tag,
+        try:
+            ds_obj = db.query(Dataset).filter(Dataset.name == "IUGC2024-Fetal-Ultrasound-V3").first()
+            tr_run = TrainingRun(
+                dataset_id=ds_obj.id if ds_obj else None,
+                dataset_version=ds_obj.version if ds_obj else "3.0.0",
                 task_name="fetal_head_segmentation_and_plane_classification",
                 architecture="FetalHeadUNet-v2",
-                dataset_version="3.0.0",
-                b2_bucket=settings.B2_BUCKET_NAME or "fetalytics-videos",
-                b2_artifact_key=b2_artifact_key,
-                local_artifact_path=str(v2_ckpt_path),
-                artifact_sha256=artifact_sha256,
-                artifact_size_bytes=artifact_size,
+                random_seed=seed,
+                hyperparameters={
+                    "epochs": epochs,
+                    "batch_size": batch_size,
+                    "learning_rate": learning_rate,
+                    "optimizer": "AdamW",
+                    "loss": "0.45*WeightedCE + 0.50*PerClassBalancedDice + 0.05*PlaneAux",
+                },
                 preprocessing_config=pre_cfg.to_dict(),
-                evaluation_summary=evaluation_metrics,
-                confidence_intervals={
+                split_manifest=split_subjects,
+                status="completed",
+                epochs_completed=len(history),
+                best_val_metric=round(best_val_score, 4),
+                training_history=history,
+                evaluation_metrics=evaluation_metrics,
+                subgroup_metrics=subgroup_metrics,
+                started_at=started_at,
+                completed_at=completed_at,
+            )
+            db.add(tr_run)
+            db.flush()
+
+            # Do NOT activate v2.0 for production inference unless activate_for_production=True
+            if activate_for_production:
+                for old_mv in db.query(ModelVersion).filter(ModelVersion.version_tag != v2_version_tag).all():
+                    old_mv.is_active = False
+
+            existing_mv = db.query(ModelVersion).filter(ModelVersion.version_tag == v2_version_tag).first()
+            if existing_mv:
+                existing_mv.training_run_id = tr_run.id
+                existing_mv.b2_artifact_key = b2_artifact_key
+                existing_mv.local_artifact_path = str(v2_ckpt_path)
+                existing_mv.artifact_sha256 = artifact_sha256
+                existing_mv.artifact_size_bytes = artifact_size
+                existing_mv.preprocessing_config = pre_cfg.to_dict()
+                existing_mv.evaluation_summary = evaluation_metrics
+                existing_mv.confidence_intervals = {
                     "fetal_head_dice_ci95": v2_fh_summary["dice_ci95"],
                     "pubic_symphysis_dice_ci95": v2_ps_summary["dice_ci95"],
-                },
-                limitations_notes=subgroup_metrics["clinical_limitations"],
-                is_active=bool(activate_for_production),
-            )
-            db.add(mv)
-        db.commit()
+                }
+                existing_mv.limitations_notes = subgroup_metrics["clinical_limitations"]
+                existing_mv.is_active = bool(activate_for_production)
+            else:
+                mv = ModelVersion(
+                    training_run_id=tr_run.id,
+                    model_name="Fetalytics-HeadSeg-UNet-v2",
+                    version_tag=v2_version_tag,
+                    task_name="fetal_head_segmentation_and_plane_classification",
+                    architecture="FetalHeadUNet-v2",
+                    dataset_version="3.0.0",
+                    b2_bucket=settings.B2_BUCKET_NAME or "fetalytics-videos",
+                    b2_artifact_key=b2_artifact_key,
+                    local_artifact_path=str(v2_ckpt_path),
+                    artifact_sha256=artifact_sha256,
+                    artifact_size_bytes=artifact_size,
+                    preprocessing_config=pre_cfg.to_dict(),
+                    evaluation_summary=evaluation_metrics,
+                    confidence_intervals={
+                        "fetal_head_dice_ci95": v2_fh_summary["dice_ci95"],
+                        "pubic_symphysis_dice_ci95": v2_ps_summary["dice_ci95"],
+                    },
+                    limitations_notes=subgroup_metrics["clinical_limitations"],
+                    is_active=bool(activate_for_production),
+                )
+                db.add(mv)
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            print(f"[!] Training DB registration skipped: {exc}", flush=True)
 
     report_payload = {
         "version_tag": v2_version_tag,
