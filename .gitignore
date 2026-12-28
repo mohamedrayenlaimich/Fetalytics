@@ -57,6 +57,9 @@ videos/output/*
 AI/datasets/raw/
 AI/datasets/extracted/
 AI/datasets/cache/
+AI/datasets/.cache/
+AI/datasets/*cache*
+sample_ultrasounds/
 AI/models/weights/
 AI/models/checkpoints/
 *.pt
