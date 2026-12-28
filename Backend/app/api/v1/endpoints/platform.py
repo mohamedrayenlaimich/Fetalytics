@@ -428,18 +428,28 @@ async def initiate_upload(
     width, height, total_frames, fps, duration = None, None, None, None, None
     if media_type == "video":
         cap = cv2.VideoCapture(str(dest_path))
-        if cap.isOpened():
+        try:
+            if not cap.isOpened():
+                raise HTTPException(status_code=400, detail="Uploaded video could not be opened.")
+            ok, first_frame = cap.read()
+            if not ok or first_frame is None or first_frame.size == 0:
+                raise HTTPException(status_code=400, detail="Uploaded video contains no readable frames.")
             total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
-            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            duration = round(total_frames / fps, 2) if (fps and total_frames) else None
-        cap.release()
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            height, width = first_frame.shape[:2]
+            duration = round(total_frames / fps, 2) if fps > 0 and total_frames > 0 else None
+        except HTTPException:
+            dest_path.unlink(missing_ok=True)
+            raise
+        finally:
+            cap.release()
     else:
         img = cv2.imread(str(dest_path))
-        if img is not None:
-            height, width = img.shape[:2]
-            total_frames = 1
+        if img is None or img.size == 0:
+            dest_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="Uploaded image is corrupt or unreadable.")
+        height, width = img.shape[:2]
+        total_frames = 1
 
     b2_key = None
     if sync_to_b2 and settings.b2_is_configured:
@@ -741,10 +751,70 @@ def stream_job_media(
         if kf_str:
             target_path = Path(kf_str)
 
+    # Older image jobs may store their annotated artifact on the report record only.
+    if media_kind in {"annotated", "keyframe"} and (not target_path or not target_path.is_file()):
+        report = db.query(AnalysisReport).filter(AnalysisReport.analysis_job_id == job.id).first()
+        if report and report.annotated_media_path:
+            report_path = Path(report.annotated_media_path)
+            if report_path.is_file():
+                target_path = report_path
+
     if not target_path or not target_path.exists():
         raise HTTPException(status_code=404, detail=f"Requested media '{media_kind}' is not available.")
 
     return FileResponse(path=str(target_path), filename=target_path.name)
+
+
+@router.post("/jobs/{job_id}/copilot", dependencies=[Depends(verify_clinical_auth)])
+async def analyze_job_with_gemini_copilot(
+    job_id: int,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """
+    Run Gemini Multimodal AI Sonography Copilot on the job's ultrasound scan/keyframe
+    to generate an anatomical scan plane evaluation, landmark assessment, and actionable transducer advice.
+    """
+    job = db.query(AnalysisJob).filter(AnalysisJob.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Analysis job not found.")
+
+    target_path: Optional[Path] = None
+    if job.input_local_path and Path(job.input_local_path).exists():
+        target_path = Path(job.input_local_path)
+    elif job.output_local_path and Path(job.output_local_path).exists():
+        target_path = Path(job.output_local_path)
+
+    if not target_path or not target_path.exists():
+        raise HTTPException(status_code=404, detail="Scan media file not available for Copilot review.")
+
+    # Read image bytes
+    if target_path.suffix.lower() in [".mp4", ".avi", ".mov"]:
+        import cv2
+        cap = cv2.VideoCapture(str(target_path))
+        ret, frame = cap.read()
+        cap.release()
+        if not ret or frame is None:
+            raise HTTPException(status_code=500, detail="Unable to extract video frame for Copilot review.")
+        _, buf = cv2.imencode(".jpg", frame)
+        img_bytes = buf.tobytes()
+        mime_type = "image/jpeg"
+    else:
+        img_bytes = target_path.read_bytes()
+        suffix = target_path.suffix.lower()
+        mime_type = "image/png" if suffix == ".png" else "image/webp" if suffix == ".webp" else "image/jpeg"
+
+    from Backend.app.services.gemini_copilot import generate_sonography_copilot_analysis
+    result = await generate_sonography_copilot_analysis(
+        image_bytes=img_bytes,
+        mime_type=mime_type,
+        scan_filename=job.source_filename,
+        unet_summary=job.result_summary,
+    )
+
+    if not result.get("success"):
+        raise HTTPException(status_code=502, detail=result.get("error", "Copilot evaluation failed."))
+
+    return result
 
 
 @router.delete("/jobs/{job_id}", dependencies=[Depends(verify_clinical_auth)])

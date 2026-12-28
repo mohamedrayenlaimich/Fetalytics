@@ -2,10 +2,15 @@ from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session
 from Backend.app.core.database import get_db
+from Backend.app.core.security import verify_clinical_auth
 from Backend.app.models.patient import Patient
 from Backend.app.schemas.patient import PatientCreate, PatientUpdate, PatientResponse
 
-router = APIRouter(prefix="/patients", tags=["Patients"])
+router = APIRouter(
+    prefix="/patients",
+    tags=["Patients"],
+    dependencies=[Depends(verify_clinical_auth)],
+)
 
 @router.post("/", response_model=PatientResponse, status_code=status.HTTP_201_CREATED)
 def create_patient(payload: PatientCreate, db: Session = Depends(get_db)):

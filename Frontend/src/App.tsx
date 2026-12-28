@@ -1,105 +1,163 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useCallback } from "react";
 import {
   AnalysisJobRecord,
   DatasetRecord,
+  MeasurementRecord,
   ModelVersionRecord,
 } from "./types/api";
 import {
   fetchDatasets,
   fetchJobDetail,
+  fetchJobMeasurements,
   fetchJobReport,
   fetchJobs,
   fetchModelVersions,
-  getJobMediaUrl,
+  setApiKey,
   uploadAndAnalyzeWithProgress,
 } from "./services/api";
+import { Header, ActiveTab } from "./components/Header";
+import { UploadSection } from "./components/UploadSection";
+import { JobQueue } from "./components/JobQueue";
+import { ImageViewer } from "./components/ImageViewer";
+import { BiometricsCards } from "./components/BiometricsCards";
+import { MeasurementsTable } from "./components/MeasurementsTable";
+import { ReviewerDraftPanel } from "./components/ReviewerDraftPanel";
+import { ModelRegistryView } from "./components/ModelRegistryView";
+import { DatasetExplorer } from "./components/DatasetExplorer";
+import { ComplianceView } from "./components/ComplianceView";
+import { QualityWarnings } from "./components/QualityWarnings";
+import { CopilotCard } from "./components/CopilotCard";
+import { IconAlertTriangle, IconRefresh, IconCheckCircle } from "./components/Icons";
 import "./App.css";
 
 export function App() {
+  const [activeTab, setActiveTab] = useState<ActiveTab>("diagnostic");
   const [datasets, setDatasets] = useState<DatasetRecord[]>([]);
   const [models, setModels] = useState<ModelVersionRecord[]>([]);
   const [jobs, setJobs] = useState<AnalysisJobRecord[]>([]);
   const [selectedJob, setSelectedJob] = useState<AnalysisJobRecord | null>(null);
-
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [subjectId, setSubjectId] = useState<string>("SUBJ-CLINICAL-001");
-  const [pixelSpacingInput, setPixelSpacingInput] = useState<string>("");
-  const [frameStep, setFrameStep] = useState<number>(4);
-
-  const [uploadPercent, setUploadPercent] = useState<number>(0);
-  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [measurements, setMeasurements] = useState<MeasurementRecord[]>([]);
+  const [uploadPercent, setUploadPercent] = useState(0);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isBackendConnected, setIsBackendConnected] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [apiKeyInput, setApiKeyInput] = useState("");
 
-  const loadOverview = async () => {
+  const loadOverview = useCallback(async () => {
+    setIsRefreshing(true);
     try {
-      const [dsList, mvList, jobList] = await Promise.all([
+      const [dsList, modelList, jobList] = await Promise.all([
         fetchDatasets(),
         fetchModelVersions(),
         fetchJobs(),
       ]);
       setDatasets(dsList);
-      setModels(mvList);
+      setModels(modelList);
       setJobs(jobList);
-      if (jobList.length > 0 && !selectedJob) {
-        const detail = await fetchJobDetail(jobList[0].id);
-        setSelectedJob(detail);
-      }
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Unable to connect to Fetalytics API.");
-    }
-  };
+      setIsBackendConnected(true);
+      setErrorBanner(null);
 
-  useEffect(() => {
-    loadOverview();
+      const firstJob = jobList[0];
+      if (!firstJob) {
+        setSelectedJob(null);
+        setMeasurements([]);
+        return;
+      }
+      const [detail, jobMeasurements] = await Promise.all([
+        fetchJobDetail(firstJob.id),
+        fetchJobMeasurements(firstJob.id),
+      ]);
+      setSelectedJob(detail);
+      setMeasurements(jobMeasurements);
+    } catch (error) {
+      setIsBackendConnected(false);
+      setDatasets([]);
+      setModels([]);
+      setJobs([]);
+      setSelectedJob(null);
+      setMeasurements([]);
+      setErrorBanner(
+        error instanceof Error ? error.message : "Unable to connect to the Fetalytics API."
+      );
+    } finally {
+      setIsRefreshing(false);
+    }
   }, []);
 
-  // Poll active job progress when queued or processing
   useEffect(() => {
-    if (!selectedJob || !["queued", "processing"].includes(selectedJob.status)) {
-      return;
-    }
+    void loadOverview();
+  }, [loadOverview]);
+
+  useEffect(() => {
+    if (!selectedJob || !["queued", "processing"].includes(selectedJob.status)) return;
     const timer = window.setInterval(async () => {
       try {
         const updated = await fetchJobDetail(selectedJob.id);
         setSelectedJob(updated);
         if (["completed", "failed"].includes(updated.status)) {
-          const jobList = await fetchJobs();
+          const [jobList, jobMeasurements] = await Promise.all([
+            fetchJobs(),
+            fetchJobMeasurements(updated.id),
+          ]);
           setJobs(jobList);
+          setMeasurements(jobMeasurements);
         }
       } catch {
-        // Ignore transient poll errors
+        // A later poll can recover from a transient network error.
       }
     }, 1500);
     return () => window.clearInterval(timer);
   }, [selectedJob]);
 
-  const handleAnalyzeSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedFile) {
-      setErrorBanner("Please select an ultrasound image (.png, .jpg) or video (.avi, .mp4) file.");
-      return;
+  const handleSelectJob = async (jobId: number) => {
+    try {
+      const [detail, jobMeasurements] = await Promise.all([
+        fetchJobDetail(jobId),
+        fetchJobMeasurements(jobId),
+      ]);
+      setSelectedJob(detail);
+      setMeasurements(jobMeasurements);
+      setErrorBanner(null);
+    } catch (error) {
+      setErrorBanner(error instanceof Error ? error.message : "Unable to load this analysis job.");
     }
+  };
+
+  const handleAnalyzeSubmit = async ({
+    file,
+    subjectId,
+    pixelSpacingMm,
+    frameStep,
+  }: {
+    file: File;
+    subjectId: string;
+    pixelSpacingMm: number | null;
+    frameStep: number;
+  }) => {
     setErrorBanner(null);
     setIsSubmitting(true);
     setUploadPercent(0);
-
-    const parsedSpacing =
-      pixelSpacingInput.trim() !== "" ? parseFloat(pixelSpacingInput) : null;
-
     try {
       const createdJob = await uploadAndAnalyzeWithProgress(
-        selectedFile,
-        subjectId.trim() || "SUBJ-CLINICAL-001",
-        parsedSpacing,
+        file,
+        subjectId,
+        pixelSpacingMm,
         frameStep,
-        (pct) => setUploadPercent(pct)
+        setUploadPercent
       );
-      const detail = await fetchJobDetail(createdJob.id);
+      const [detail, jobList] = await Promise.all([
+        fetchJobDetail(createdJob.id),
+        fetchJobs(),
+      ]);
       setSelectedJob(detail);
-      const jobList = await fetchJobs();
       setJobs(jobList);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Upload or analysis initiation failed.");
+      setMeasurements(detail.measurements ?? []);
+      setIsBackendConnected(true);
+    } catch (error) {
+      setErrorBanner(
+        error instanceof Error ? error.message : "Scan upload or analysis failed."
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -107,330 +165,144 @@ export function App() {
 
   const handleDownloadReport = async (jobId: number) => {
     try {
-      const rep = await fetchJobReport(jobId);
-      const blob = new Blob([JSON.stringify(rep, null, 2)], {
+      const report = await fetchJobReport(jobId);
+      const blob = new Blob([JSON.stringify(report, null, 2)], {
         type: "application/json",
       });
       const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `fetalytics_report_job_${jobId}.json`;
-      a.click();
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `fetalytics_analysis_report_${jobId}.json`;
+      link.click();
       URL.revokeObjectURL(url);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Report download failed.");
+    } catch (error) {
+      setErrorBanner(error instanceof Error ? error.message : "Report retrieval failed.");
     }
   };
 
-  const activeModel = models[0] || null;
+  const handleConnect = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setApiKey(apiKeyInput);
+    await loadOverview();
+    setApiKeyInput("");
+  };
+
+  const activeModel = models.find((model) => model.is_active) || models[0] || null;
 
   return (
-    <div className="fetalytics-app">
-      <header className="top-header">
-        <div>
-          <h1>Fetalytics — Clinical Decision-Support & MLOps Platform</h1>
-          <p className="subtitle">
-            Traceable Fetal Ultrasound Image & Video Biometry · Backblaze B2 · Neon PostgreSQL
-          </p>
-        </div>
-        <div className="disclaimer-pill">
-          ⚠️ RESEARCH & CLINICAL DECISION-SUPPORT ONLY — NOT AN AUTONOMOUS DIAGNOSTIC SYSTEM
-        </div>
-      </header>
+    <div className="fetalytics-root">
+      <Header
+        activeTab={activeTab}
+        onTabChange={setActiveTab}
+        activeModel={activeModel}
+        onRefresh={loadOverview}
+        isRefreshing={isRefreshing}
+      />
 
-      {errorBanner && (
-        <div className="alert-banner error">
-          <span>{errorBanner}</span>
-          <button onClick={() => setErrorBanner(null)}>Dismiss</button>
+      {!isBackendConnected && (
+        <div className="offline-notice-bar" role="status">
+          <div className="offline-notice-content">
+            <span className="notice-dot" />
+            <span>
+              <strong>API unavailable.</strong> No sample patient or model results are shown.
+              Connect with the server API key, or check API availability.
+            </span>
+          </div>
+          <form onSubmit={handleConnect} className="offline-retry-btn">
+            <label htmlFor="api-key-input">API key</label>
+            <input
+              id="api-key-input"
+              type="password"
+              autoComplete="off"
+              value={apiKeyInput}
+              onChange={(event) => setApiKeyInput(event.target.value)}
+              aria-label="Server API key"
+            />
+            <button type="submit" disabled={!apiKeyInput.trim() || isRefreshing}>
+              <IconRefresh size={13} />
+              <span>Connect</span>
+            </button>
+          </form>
         </div>
       )}
 
-      <main className="main-grid">
-        {/* Left column: Upload & Job Queue + Model & Dataset Registry */}
-        <section className="panel">
-          <h2>1. Upload & Start Ultrasound Analysis</h2>
-          <form onSubmit={handleAnalyzeSubmit} className="upload-form">
-            <label>
-              Pseudonymous Subject ID
-              <input
-                type="text"
-                value={subjectId}
-                onChange={(e) => setSubjectId(e.target.value)}
-                required
-              />
-            </label>
-
-            <label>
-              Ultrasound Image (.png, .jpg) or Video (.avi, .mp4)
-              <input
-                type="file"
-                accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.webp,.mp4,.avi,.mov"
-                onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
-              />
-            </label>
-
-            <div className="row-inputs">
-              <label>
-                Calibration (mm / pixel) <small>(optional)</small>
-                <input
-                  type="number"
-                  step="0.001"
-                  min="0.01"
-                  placeholder="Leave blank if uncalibrated"
-                  value={pixelSpacingInput}
-                  onChange={(e) => setPixelSpacingInput(e.target.value)}
-                />
-              </label>
-
-              <label>
-                Video Frame Step
-                <input
-                  type="number"
-                  min="1"
-                  max="30"
-                  value={frameStep}
-                  onChange={(e) => setFrameStep(Number(e.target.value))}
-                />
-              </label>
-            </div>
-
-            {isSubmitting && (
-              <div className="progress-box">
-                <div className="progress-label">Upload Progress: {uploadPercent}%</div>
-                <div className="progress-bar">
-                  <div className="progress-fill" style={{ width: `${uploadPercent}%` }} />
-                </div>
-              </div>
-            )}
-
-            <button type="submit" className="primary-btn" disabled={isSubmitting}>
-              {isSubmitting ? "Uploading & Queuing..." : "Upload & Run AI Analysis"}
-            </button>
-          </form>
-
-          <h3>Recent Analysis Jobs</h3>
-          <div className="job-list">
-            {jobs.map((j) => (
-              <div
-                key={j.id}
-                className={`job-item ${selectedJob?.id === j.id ? "active" : ""}`}
-                onClick={async () => {
-                  const detail = await fetchJobDetail(j.id);
-                  setSelectedJob(detail);
-                }}
-              >
-                <div>
-                  <strong>Job #{j.id}</strong> — {j.source_filename}
-                  <div className="job-meta">
-                    {j.job_type} · {j.is_calibrated ? `${j.pixel_spacing_mm} mm/px` : "Uncalibrated (px)"}
-                  </div>
-                </div>
-                <span className={`status-badge ${j.status}`}>
-                  {j.status} ({j.progress_percent}%)
-                </span>
-              </div>
-            ))}
+      {errorBanner && (
+        <div className="alert-banner error global-alert" role="alert">
+          <div className="alert-banner-content">
+            <IconAlertTriangle size={18} className="alert-banner-icon" />
+            <span>{errorBanner}</span>
           </div>
+          <button className="dismiss-btn" onClick={() => setErrorBanner(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
 
-          <h3>Registered Model Version & Validation Summary</h3>
-          {activeModel ? (
-            <div className="meta-card">
-              <div>
-                <strong>Version Tag:</strong> <code>{activeModel.version_tag}</code>
-              </div>
-              <div>
-                <strong>Architecture:</strong> {activeModel.architecture} ({activeModel.task_name})
-              </div>
-              <div>
-                <strong>B2 Artifact Key:</strong>{" "}
-                <code>{activeModel.b2_artifact_key || "Local checkpoint verified"}</code>
-              </div>
-              {activeModel.evaluation_summary?.segmentation && (
-                <div className="metrics-mini">
-                  <span>
-                    FH Dice: {activeModel.evaluation_summary.segmentation.fetal_head_dice_mean} (95% CI:{" "}
-                    {activeModel.evaluation_summary.segmentation.fetal_head_dice_ci95.join(" – ")})
-                  </span>
-                  <span>
-                    Baseline Otsu Dice:{" "}
-                    {activeModel.evaluation_summary.segmentation.baseline_otsu_fetal_head_dice_mean}
-                  </span>
-                </div>
-              )}
-              {activeModel.limitations_notes && (
-                <p className="limitations-text">{activeModel.limitations_notes}</p>
-              )}
-            </div>
-          ) : (
-            <p className="muted">No trained model version registered yet.</p>
-          )}
+      <main className="clinical-main-content">
+        {activeTab === "diagnostic" && (
+          <div className="diagnostic-cockpit-grid">
+            <aside className="cockpit-sidebar">
+              <UploadSection
+                onAnalyzeSubmit={handleAnalyzeSubmit}
+                isSubmitting={isSubmitting}
+                uploadPercent={uploadPercent}
+              />
+              <JobQueue
+                jobs={jobs}
+                selectedJobId={selectedJob?.id ?? null}
+                onSelectJob={handleSelectJob}
+              />
+            </aside>
 
-          <h3>Registered Cloud Datasets (Backblaze B2 → Neon DB)</h3>
-          {datasets.map((d) => (
-            <div key={d.id} className="meta-card">
-              <strong>
-                {d.name} (v{d.version})
-              </strong>{" "}
-              — <span className="status-badge completed">{d.status}</span>
-              <div className="job-meta">
-                B2: <code>{d.b2_bucket}/{d.b2_prefix}</code> · Total files: {d.total_files}
-              </div>
-              {d.split_summary && (
-                <div className="job-meta">
-                  Subject Splits: Train={d.split_summary.train || 0}, Val={d.split_summary.val || 0}, Test=
-                  {d.split_summary.test || 0} (0 leakage)
-                </div>
-              )}
-            </div>
-          ))}
-        </section>
-
-        {/* Right column: Selected Job Results, Visualizations, Measurements & Warnings */}
-        <section className="panel">
-          <h2>2. Analysis Visualization, Measurements & Traceability Report</h2>
-          {!selectedJob ? (
-            <p className="muted">Select or submit an ultrasound scan to view analysis results.</p>
-          ) : (
-            <div className="job-detail">
-              <div className="detail-header">
-                <div>
-                  <h3>
-                    Job #{selectedJob.id}: {selectedJob.source_filename}
-                  </h3>
-                  <div className="job-meta">
-                    UUID: <code>{selectedJob.uuid}</code> · SHA-256:{" "}
-                    <code>{selectedJob.source_sha256?.slice(0, 16)}…</code>
-                  </div>
-                </div>
-                <button
-                  className="secondary-btn"
-                  onClick={() => handleDownloadReport(selectedJob.id)}
-                  disabled={selectedJob.status !== "completed"}
-                >
-                  Download JSON Report
-                </button>
-              </div>
-
-              {/* Analysis Progress Bar */}
-              <div className="progress-box">
-                <div className="progress-label">
-                  Status: <strong>{selectedJob.status.toUpperCase()}</strong> ({selectedJob.progress_percent}%)
-                  {selectedJob.processing_time_ms
-                    ? ` · Processed in ${selectedJob.processing_time_ms} ms`
-                    : ""}
-                </div>
-                <div className="progress-bar">
-                  <div
-                    className="progress-fill"
-                    style={{ width: `${selectedJob.progress_percent}%` }}
-                  />
-                </div>
-              </div>
-
-              {selectedJob.status === "failed" && (
-                <div className="alert-banner error">
-                  Analysis Failed: {selectedJob.error_message || "Unknown processing error."}
-                </div>
-              )}
-
-              {selectedJob.result_summary?.overall_confidence !== undefined &&
-                selectedJob.result_summary.overall_confidence < 0.55 && (
-                  <div className="alert-banner warning">
-                    ⚠️ Insufficient AI Confidence (
-                    {(selectedJob.result_summary.overall_confidence * 100).toFixed(1)}%): Manual
-                    sonographer verification is strictly required before clinical interpretation.
-                  </div>
-                )}
-
-              {selectedJob.quality_warnings && selectedJob.quality_warnings.length > 0 && (
-                <div className="warnings-box">
-                  <strong>Quality Control & Calibration Warnings:</strong>
-                  <ul>
-                    {selectedJob.quality_warnings.map((w, idx) => (
-                      <li key={idx}>{w}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {selectedJob.status === "completed" && (
+            <section className="cockpit-viewport">
+              {selectedJob ? (
                 <>
-                  <div className="media-comparison">
-                    <div className="media-card">
-                      <h4>Original Input ({selectedJob.job_type === "video_analysis" ? "Video" : "Image"})</h4>
-                      {selectedJob.job_type === "image_analysis" ? (
-                        <img
-                          src={getJobMediaUrl(selectedJob.id, "original")}
-                          alt="Original Ultrasound"
-                        />
-                      ) : (
-                        <video
-                          src={getJobMediaUrl(selectedJob.id, "original")}
-                          controls
-                          muted
-                        />
-                      )}
-                    </div>
-
-                    <div className="media-card">
-                      <h4>AI Annotated Output (Contour, Ellipse & Landmarks)</h4>
-                      <img
-                        src={getJobMediaUrl(selectedJob.id, "keyframe")}
-                        alt="AI Annotated Keyframe"
-                      />
-                    </div>
-                  </div>
-
-                  <h3>Reproducible Biometric & Intrapartum Measurements</h3>
-                  {selectedJob.measurements && selectedJob.measurements.length > 0 ? (
-                    <table className="measurements-table">
-                      <thead>
-                        <tr>
-                          <th>Metric</th>
-                          <th>Value</th>
-                          <th>Unit</th>
-                          <th>Calibrated</th>
-                          <th>Uncertainty</th>
-                          <th>AI Confidence</th>
-                          <th>Method</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {selectedJob.measurements.map((m) => (
-                          <tr key={m.id}>
-                            <td>
-                              <strong>{m.measurement_type}</strong>
-                            </td>
-                            <td>{m.value.toFixed(2)}</td>
-                            <td>
-                              <code>{m.unit}</code>
-                            </td>
-                            <td>{m.is_calibrated ? "Yes" : "No (Pixels only)"}</td>
-                            <td>
-                              ±{m.uncertainty_mm !== null ? `${m.uncertainty_mm} mm` : `${m.uncertainty_px} px`}
-                            </td>
-                            <td>{(m.confidence_score * 100).toFixed(1)}%</td>
-                            <td>
-                              <small>{m.method}</small>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  ) : (
-                    <p className="muted">
-                      No anatomical measurements extracted (structure not detected or insufficient plane quality).
-                    </p>
-                  )}
+                  <ImageViewer job={selectedJob} />
+                  <CopilotCard jobId={selectedJob.id} sourceFilename={selectedJob.source_filename} />
+                  <BiometricsCards job={selectedJob} measurements={measurements} />
+                  <QualityWarnings
+                    warnings={selectedJob.quality_warnings}
+                    overallConfidence={selectedJob.result_summary?.overall_confidence}
+                    isCalibrated={selectedJob.is_calibrated}
+                    planeProbability={selectedJob.result_summary?.standard_plane_probability}
+                    isStandardPlane={selectedJob.result_summary?.is_standard_plane}
+                  />
+                  <MeasurementsTable
+                    measurements={measurements}
+                    jobId={selectedJob.id}
+                    onDownloadReport={handleDownloadReport}
+                    disclaimer={selectedJob.disclaimer}
+                  />
+                  <ReviewerDraftPanel job={selectedJob} measurements={measurements} />
                 </>
+              ) : (
+                <div className="card empty-diagnostic-state">
+                  <IconCheckCircle size={40} className="empty-icon" />
+                  <h3>No Analysis Selected</h3>
+                  <p>Submit a scan for analysis or select a job from the queue.</p>
+                </div>
               )}
-
-              <div className="clinical-disclaimer-footer">{selectedJob.disclaimer}</div>
-            </div>
-          )}
-        </section>
+            </section>
+          </div>
+        )}
+        {activeTab === "models" && <ModelRegistryView models={models} />}
+        {activeTab === "datasets" && <DatasetExplorer datasets={datasets} />}
+        {activeTab === "compliance" && <ComplianceView />}
       </main>
+
+      <footer className="clinical-footer">
+        <div className="footer-left">
+          <span className="footer-brand">FETALYTICS RESEARCH</span>
+          <span className="footer-meta">
+            Model and dataset information is shown only when returned by the configured API.
+          </span>
+        </div>
+        <div className="footer-right">
+          <span className="highlight-warning">RESEARCH USE — NOT A DIAGNOSIS</span>
+        </div>
+      </footer>
     </div>
   );
 }
+
 export default App;

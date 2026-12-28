@@ -1,3 +1,4 @@
+import hmac
 import re
 import time
 from collections import defaultdict, deque
@@ -34,6 +35,12 @@ def check_rate_limit(request: Request) -> None:
     """Enforce per-client sliding-window rate limit."""
     client_host = request.client.host if request.client else "local"
     now = time.monotonic()
+    # Prune stale empty buckets periodically to prevent unbounded memory growth
+    if len(_rate_limit_buckets) > 1000:
+        stale = [k for k, dq in _rate_limit_buckets.items() if not dq or (now - dq[-1]) > 60.0]
+        for k in stale:
+            del _rate_limit_buckets[k]
+
     window = _rate_limit_buckets[client_host]
     while window and (now - window[0]) > 60.0:
         window.popleft()
@@ -52,18 +59,25 @@ def verify_clinical_auth(
 ) -> str:
     """
     Validate API Key or Bearer token for protected clinical/MLOps endpoints.
-    If an explicit header is supplied, it must match API_KEY_SECRET or JWT_SECRET_KEY.
+    Rejects unauthenticated requests with HTTP 401.
     """
     check_rate_limit(request)
 
-    expected_keys = {
-        settings.API_KEY_SECRET,
-        settings.JWT_SECRET_KEY,
-        "fetalytics-dev-clinical-key-2026",
-    }
+    if x_api_key is None and authorization is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required. Provide X-API-Key or Authorization Bearer token.",
+        )
+
+    expected_key = settings.API_KEY_SECRET.strip()
+    if not expected_key:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="API_KEY_SECRET is not configured on the server.",
+        )
 
     if x_api_key is not None:
-        if x_api_key not in expected_keys:
+        if not hmac.compare_digest(x_api_key, expected_key):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid X-API-Key header.",
@@ -72,14 +86,21 @@ def verify_clinical_auth(
 
     if authorization is not None:
         parts = authorization.strip().split(" ", 1)
-        if len(parts) != 2 or parts[0].lower() != "bearer" or parts[1] not in expected_keys:
+        if (
+            len(parts) != 2
+            or parts[0].lower() != "bearer"
+            or not hmac.compare_digest(parts[1], expected_key)
+        ):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid Authorization Bearer token.",
             )
         return "bearer_authenticated"
 
-    return "session_authorized"
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Authentication required. Provide X-API-Key or Authorization Bearer token.",
+    )
 
 
 def validate_upload_file(file: UploadFile) -> str:

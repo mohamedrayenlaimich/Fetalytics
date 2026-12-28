@@ -30,8 +30,8 @@ class Settings:
     B2_PRESIGNED_URL_EXPIRY_SECONDS: int = int(os.getenv("B2_PRESIGNED_URL_EXPIRY_SECONDS", "900"))
 
     # Security, upload limits, and rate limits
-    API_KEY_SECRET: str = os.getenv("API_KEY_SECRET", "fetalytics-dev-clinical-key-2026")
-    JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", "fetalytics-jwt-secret-2026-research-support")
+    # Never ship a usable authentication secret in source defaults.
+    API_KEY_SECRET: str = os.getenv("API_KEY_SECRET", "")
     MAX_UPLOAD_SIZE_MB: int = int(os.getenv("MAX_UPLOAD_SIZE_MB", "500"))
     RATE_LIMIT_PER_MINUTE: int = int(os.getenv("RATE_LIMIT_PER_MINUTE", "120"))
 
@@ -39,6 +39,21 @@ class Settings:
     TEMP_STORAGE_DIR: Path = BASE_DIR / os.getenv("TEMP_STORAGE_DIR", "tmp_ingest")
     RETENTION_DAYS_UPLOADS: int = int(os.getenv("RETENTION_DAYS_UPLOADS", "30"))
     RETENTION_DAYS_ARTIFACTS: int = int(os.getenv("RETENTION_DAYS_ARTIFACTS", "90"))
+
+    # Google Gemini AI Copilot
+    GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
+    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+
+    # CORS allowed origins
+    CORS_ORIGINS: str = os.getenv(
+        "CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000",
+    )
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        origins = [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+        return [origin for origin in origins if origin != "*"]
 
     @property
     def b2_full_endpoint_url(self) -> str:

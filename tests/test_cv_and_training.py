@@ -150,14 +150,25 @@ def test_temporal_tracker_and_inference_pipelines(tmp_path: Path) -> None:
     assert summary["identity_switches"] == 0
     assert summary["mean_temporal_iou"] > 0.8
 
-    # End-to-end image & video inference test
+    # End-to-end image & video inference test (requires the trained checkpoint)
     img, _ = _make_synthetic_ultrasound_and_mask()
     img_path = tmp_path / "synthetic_frame.png"
     cv2.imwrite(str(img_path), img)
 
-    engine = UltrasoundInferenceEngine()
-    img_out = engine.analyze_image(img_path, pixel_spacing_mm=0.2, output_dir=tmp_path)
-    assert img_out.source_file == "synthetic_frame.png"
-    assert len(img_out.source_sha256) == 64
-    assert Path(img_out.annotated_image_path).exists()
-    assert "DECISION-SUPPORT ONLY" in img_out.disclaimer
+    default_ckpt = (
+        Path(__file__).resolve().parent.parent
+        / "AI"
+        / "models"
+        / "weights"
+        / "fetal_head_unet_best.pt"
+    )
+    if default_ckpt.is_file():
+        engine = UltrasoundInferenceEngine()
+        img_out = engine.analyze_image(img_path, pixel_spacing_mm=0.2, output_dir=tmp_path)
+        assert img_out.source_file == "synthetic_frame.png"
+        assert len(img_out.source_sha256) == 64
+        assert Path(img_out.annotated_image_path).exists()
+        assert "DECISION-SUPPORT ONLY" in img_out.disclaimer
+    else:
+        with pytest.raises(FileNotFoundError, match="checkpoint"):
+            UltrasoundInferenceEngine()

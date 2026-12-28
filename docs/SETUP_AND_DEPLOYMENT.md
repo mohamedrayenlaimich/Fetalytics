@@ -13,7 +13,10 @@
 2. Configure the required environment variables in `.env`:
    - `DATABASE_URL`: Neon PostgreSQL connection string (`postgresql://...`)
    - `B2_KEY_ID`, `B2_KEY_NAME`, `B2_APPLICATION_KEY`, `B2_ENDPOINT_URL`, `B2_BUCKET_NAME`
-   - `API_KEY_SECRET`, `JWT_SECRET_KEY`, `MAX_UPLOAD_SIZE_MB`, `RATE_LIMIT_PER_MINUTE`
+   - `API_KEY_SECRET`, `MAX_UPLOAD_SIZE_MB`, `RATE_LIMIT_PER_MINUTE`
+   - Generate a high-entropy `API_KEY_SECRET`; the server refuses protected requests if it is unset.
+
+The current API uses one shared API key and does not provide user accounts, roles, or patient-level authorization. The browser prompts for the key at runtime and keeps it in tab-scoped storage; it is still accessible to the browser user. This is a development integration only. Do not use it with identifiable patient data or expose the API directly to the internet. Production use requires an authenticated server-side proxy or a reviewed user-authentication system.
 3. Install Python dependencies:
    ```powershell
    python -m pip install -r requirements.txt
@@ -95,3 +98,72 @@ npm run dev
 ```powershell
 python -m pytest tests/ Backend/test_api_endpoints.py -v
 ```
+
+## 8. Local Windows Quick Start
+
+This project can run locally with SQLite; Neon and Backblaze B2 are optional for the local image-analysis workflow. Use Python 3.11 and Node.js. Do not point a local test run at a production database.
+
+### One-time setup
+
+From PowerShell:
+
+```powershell
+cd C:\Users\MSI\OneDrive\Documents\Fetalytics
+py -3.11 -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install --upgrade pip
+& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+notepad .env
+```
+
+Set these values in the root `.env`:
+
+- `DATABASE_URL=sqlite:///./fetalytics_local.db` for a local database. This is a file in the repository root; no separate database server is needed.
+- `API_KEY_SECRET=` followed by a long, randomly generated local secret. Enter the same secret in Fetalytics when the page asks for the API key.
+- `GEMINI_API_KEY=` is optional. Without it, image analysis works and the Gemini commentary button will return an unavailable-service error.
+- `GEMINI_MODEL=gemini-3.1-flash-lite` is the default model setting.
+- B2 credentials are optional unless you want cloud storage or dataset ingestion. Keep all credentials in `.env`, never in frontend files.
+
+The inference checkpoint is intentionally excluded from Git. Put the authorized checkpoint at `AI\models\weights\fetal_head_unet_best.pt`. If it is missing, the server starts but analysis jobs fail clearly; the model will not run with random weights. Training comparison can also use `AI\models\weights\FetalHeadUNet-v1.0-seed42_ORIGINAL.pt` when that reference file is available.
+
+### Terminal 1 — database migration and backend
+
+```powershell
+cd C:\Users\MSI\OneDrive\Documents\Fetalytics
+& .\.venv\Scripts\python.exe -m alembic upgrade head
+& .\.venv\Scripts\python.exe -m uvicorn Backend.app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+Open `http://127.0.0.1:8000/health`; a healthy local run reports `connected (sqlite)`. API documentation is at `http://127.0.0.1:8000/docs`.
+
+### Terminal 2 — frontend
+
+```powershell
+cd C:\Users\MSI\OneDrive\Documents\Fetalytics\Frontend
+npm ci
+npm run dev -- --host 127.0.0.1
+```
+
+Open `http://127.0.0.1:5173`. The frontend calls `http://127.0.0.1:8000/api/v1` by default. At the API-key prompt, enter the same `API_KEY_SECRET` value from `.env`.
+
+### Training configuration
+
+The existing training pipeline exposes dataset, epochs, batch size, learning rate, image size, device, output directory, and seed. It requires the authorized extracted dataset and segmentation labels; training was not run as part of local application verification.
+
+```powershell
+cd C:\Users\MSI\OneDrive\Documents\Fetalytics
+& .\.venv\Scripts\python.exe AI\training\cli.py --extracted-dir tmp_ingest\DatasetV3\extracted --epochs 16 --batch-size 8 --lr 0.003 --image-size 256 --device auto --output-dir results\training --seed 42 --no-b2-upload
+```
+
+`--device` accepts `auto`, `cpu`, or `cuda`; an unavailable requested CUDA device fails with a clear error. Image size must be at least 64 and divisible by 16. Training checkpoints and reports go under the selected output directory. A newly trained checkpoint is not used for inference unless you explicitly pass `--activate-for-production` after reviewing its held-out evaluation.
+
+## 9. Local application walkthrough
+
+1. Start both terminals and open `http://127.0.0.1:5173`.
+2. Enter the local API key.
+3. Choose an anonymized subject ID or keep the generated pseudonym, select an image, and optionally enter its real pixel spacing. Do not guess calibration.
+4. Submit the image. The backend creates the patient record, examination, scan, and analysis session as part of the upload workflow.
+5. Select the job in the queue to view its source, segmentation overlay, QC warnings, measurements, and generated JSON report.
+6. Save a reviewer-entered draft if needed; it remains unsigned. Re-select a previous job from the queue to view its saved results.
+
+The included `sample_ultrasounds\standard_axial_head_plane_sample.png` is non-identifying and useful for checking upload, inference, annotation, QC, and report flow. Its current model output fails contour QC and therefore has no biometric measurements. That is an expected safe rejection; it is not evidence that every scan will produce measurements. Only measurements from a QC-passing segmentation are displayed. Fetalytics does not provide a validated diagnosis.

@@ -24,6 +24,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--epochs", type=int, default=12, help="Number of training epochs")
     parser.add_argument("--batch-size", type=int, default=8, help="Mini-batch size")
     parser.add_argument("--lr", type=float, default=3e-3, help="Learning rate")
+    parser.add_argument("--image-size", type=int, default=256, help="Square training and inference image size (>=64, divisible by 16)")
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto", help="Training device")
+    parser.add_argument("--output-dir", type=Path, default=None, help="Optional root directory for checkpoints and evaluation reports")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--patience", type=int, default=4, help="Early stopping patience on validation Dice")
     parser.add_argument("--no-b2-upload", action="store_true", help="Skip uploading model artifact to B2")
@@ -44,6 +47,9 @@ def main(argv: list[str] | None = None) -> int:
             batch_size=args.batch_size,
             learning_rate=args.lr,
             seed=args.seed,
+            image_size=args.image_size,
+            device_name=args.device,
+            output_dir=args.output_dir,
             upload_to_b2=(not args.no_b2_upload),
             activate_for_production=bool(args.activate_for_production),
             early_stopping_patience=args.patience,

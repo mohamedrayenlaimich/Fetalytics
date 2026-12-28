@@ -3,6 +3,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session
 from Backend.app.core.database import get_db
+from Backend.app.core.security import verify_clinical_auth
 from Backend.app.models.analysis import AIAnalysisSession, FetalStructureDetection
 from Backend.app.models.scan import UltrasoundScan
 from Backend.app.schemas.analysis import (
@@ -13,7 +14,11 @@ from Backend.app.schemas.analysis import (
     FetalStructureDetectionResponse,
 )
 
-router = APIRouter(prefix="/analysis", tags=["AI Analysis & Inference"])
+router = APIRouter(
+    prefix="/analysis",
+    tags=["AI Analysis & Inference"],
+    dependencies=[Depends(verify_clinical_auth)],
+)
 
 @router.post("/sessions", response_model=AIAnalysisSessionResponse, status_code=status.HTTP_201_CREATED)
 def start_analysis_session(payload: AIAnalysisSessionCreate, db: Session = Depends(get_db)):

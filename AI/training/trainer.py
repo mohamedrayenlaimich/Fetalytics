@@ -510,6 +510,9 @@ def run_reproducible_training_and_evaluation(
     batch_size: int = 8,
     learning_rate: float = 3e-3,
     seed: int = 42,
+    image_size: int = 256,
+    device_name: str = "auto",
+    output_dir: Optional[Path] = None,
     upload_to_b2: bool = True,
     activate_for_production: bool = False,
     early_stopping_patience: int = 4,
@@ -525,8 +528,16 @@ def run_reproducible_training_and_evaluation(
     6. Generate side-by-side visual comparison sheets on the held-out test set.
     7. Upload versioned model checkpoint to Backblaze B2 and register in Neon PostgreSQL.
     """
+    if image_size < 64 or image_size % 16 != 0:
+        raise ValueError("image_size must be at least 64 and divisible by 16.")
+    requested_device = device_name.strip().lower()
+    if requested_device not in {"auto", "cpu", "cuda"}:
+        raise ValueError("device_name must be one of: auto, cpu, cuda.")
+    if requested_device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested, but no CUDA-capable PyTorch device is available.")
+
     set_reproducible_seed(seed)
-    pre_cfg = PreprocessingConfig()
+    pre_cfg = PreprocessingConfig(target_height=image_size, target_width=image_size)
     splits, split_subjects = load_iugc_samples_from_extracted_dir(
         extracted_root=extracted_root,
         preprocessing_config=pre_cfg,
@@ -550,7 +561,11 @@ def run_reproducible_training_and_evaluation(
     train_seg_loader = DataLoader(train_seg_ds, batch_size=batch_size, shuffle=True)
     val_seg_loader = DataLoader(val_seg_ds, batch_size=batch_size, shuffle=False)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(
+        "cuda" if requested_device == "auto" and torch.cuda.is_available()
+        else "cpu" if requested_device == "auto"
+        else requested_device
+    )
 
     # --------------------------------------------------------------------------
     # A. Train Improved FetalHeadUNet-v2.0 (4-stage context U-Net + coordinate priors)
@@ -568,12 +583,13 @@ def run_reproducible_training_and_evaluation(
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
 
-    weights_dir = BASE_DIR / "AI" / "models" / "weights"
+    default_weights_dir = BASE_DIR / "AI" / "models" / "weights"
+    weights_dir = Path(output_dir) / "weights" if output_dir is not None else default_weights_dir
     weights_dir.mkdir(parents=True, exist_ok=True)
-    v1_preserved_path = weights_dir / "FetalHeadUNet-v1.0-seed42_ORIGINAL.pt"
+    v1_preserved_path = default_weights_dir / "FetalHeadUNet-v1.0-seed42_ORIGINAL.pt"
     v2_version_tag = f"FetalHeadUNet-v2.0-seed{seed}"
     v2_ckpt_path = weights_dir / f"{v2_version_tag}.pt"
-    active_best_path = weights_dir / "fetal_head_unet_best.pt"
+    active_best_path = default_weights_dir / "fetal_head_unet_best.pt"
 
     history: List[Dict[str, float]] = []
     best_val_score = -1.0
@@ -1131,6 +1147,14 @@ def run_reproducible_training_and_evaluation(
         "preserved_v1_checkpoint": str(v1_preserved_path),
         "activated_for_production": bool(activate_for_production),
         "architecture": "FetalHeadUNet-v2",
+        "training_parameters": {
+            "epochs": epochs,
+            "batch_size": batch_size,
+            "learning_rate": learning_rate,
+            "image_size": image_size,
+            "device": str(device),
+            "output_dir": str(output_dir) if output_dir is not None else None,
+        },
         "random_seed": seed,
         "best_epoch": best_epoch,
         "checkpoint_path": str(v2_ckpt_path),
@@ -1143,9 +1167,10 @@ def run_reproducible_training_and_evaluation(
         "subgroup_metrics": subgroup_metrics,
     }
 
-    report_out = BASE_DIR / "results" / "reports" / "training_evaluation_report.json"
-    report_v2_out = BASE_DIR / "results" / "reports" / "training_evaluation_report_v2.0.json"
-    report_v1_bak = BASE_DIR / "results" / "reports" / "training_evaluation_report_v1.0_ORIGINAL.json"
+    reports_dir = Path(output_dir) / "reports" if output_dir is not None else BASE_DIR / "results" / "reports"
+    report_out = reports_dir / "training_evaluation_report.json"
+    report_v2_out = reports_dir / "training_evaluation_report_v2.0.json"
+    report_v1_bak = reports_dir / "training_evaluation_report_v1.0_ORIGINAL.json"
     report_out.parent.mkdir(parents=True, exist_ok=True)
     if report_out.exists() and not report_v1_bak.exists():
         report_v1_bak.write_text(report_out.read_text(encoding="utf-8"), encoding="utf-8")

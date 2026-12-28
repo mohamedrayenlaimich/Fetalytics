@@ -2,6 +2,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session
 from Backend.app.core.database import get_db
+from Backend.app.core.security import verify_clinical_auth
 from Backend.app.models.measurement import BiometricMeasurement
 from Backend.app.models.analysis import AIAnalysisSession
 from Backend.app.schemas.measurement import (
@@ -10,7 +11,11 @@ from Backend.app.schemas.measurement import (
     BiometricMeasurementResponse,
 )
 
-router = APIRouter(prefix="/measurements", tags=["Biometric Measurements"])
+router = APIRouter(
+    prefix="/measurements",
+    tags=["Biometric Measurements"],
+    dependencies=[Depends(verify_clinical_auth)],
+)
 
 @router.post("/", response_model=BiometricMeasurementResponse, status_code=status.HTTP_201_CREATED)
 def record_measurement(payload: BiometricMeasurementCreate, db: Session = Depends(get_db)):

@@ -22,6 +22,7 @@ class ClinicalReportUpdate(BaseModel):
     composite_ga_weeks: Optional[float] = None
     clinical_findings: Optional[str] = None
     recommendations: Optional[str] = None
+    summary_metrics: Optional[Any] = None
     status: Optional[str] = Field(None, description="'draft', 'finalized', 'archived'")
     pdf_report_path: Optional[str] = None
 

@@ -21,6 +21,7 @@ export interface AnalysisJobRecord {
   id: number;
   uuid: string;
   scan_id: number | null;
+  session_id?: number | null;
   examination_id: number | null;
   job_type: "image_analysis" | "video_analysis";
   status: "queued" | "processing" | "completed" | "failed";
@@ -49,6 +50,19 @@ export interface AnalysisJobRecord {
   completed_at?: string | null;
   disclaimer: string;
   measurements?: MeasurementRecord[];
+}
+
+export interface ClinicalReportRecord {
+  id: number;
+  scan_id: number;
+  session_id: number;
+  report_title: string;
+  clinical_findings?: string | null;
+  recommendations?: string | null;
+  summary_metrics?: unknown;
+  status: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface ModelVersionRecord {

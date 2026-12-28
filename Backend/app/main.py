@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
@@ -8,6 +10,8 @@ from Backend.app.core.migrations import run_schema_migrations
 from Backend.app.core.config import settings
 from Backend.app.api.v1.router import api_v1_router
 import Backend.app.models  # Ensures all models are recognized by SQLAlchemy
+
+logger = logging.getLogger("fetalytics.api")
 
 # Automatically ensure tables and schema migrations are applied
 run_schema_migrations(engine)
@@ -20,10 +24,10 @@ app = FastAPI(
     redoc_url="/redoc"
 )
 
-# Enable CORS for frontend applications (Vite, Next.js, React)
+# Enable CORS for configured frontend origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.cors_origins_list,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -49,8 +53,9 @@ def health_check(db: Session = Depends(get_db)):
         db.execute(text("SELECT 1"))
         return {
             "status": "healthy",
-            "database": "connected (Neon PostgreSQL)",
+            "database": f"connected ({engine.dialect.name})",
             "version": settings.VERSION
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Database connection failed: {str(e)}")
+    except Exception as exc:
+        logger.error("Database health check failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Database connection failed.") from exc

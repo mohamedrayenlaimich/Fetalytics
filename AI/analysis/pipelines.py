@@ -151,13 +151,19 @@ def render_annotated_frame(
         ts_str = f" ({timestamp_ms:.0f} ms)" if timestamp_ms is not None else ""
         hud_lines[0] += f" | Frame {frame_index}{ts_str}"
 
+    if plane_prob < 0.50:
+        hud_lines.append("MODEL PLANE SCORE BELOW THRESHOLD")
+        hud_lines.append("REVIEW OUTPUT; NOT A CLINICAL DETERMINATION")
+    elif not extraction.measurements:
+        hud_lines.append("LANDMARK STATUS: NO AXIAL BIPARIETAL CRANIUM DETECTED")
+
     for m in extraction.measurements:
         hud_lines.append(f"{m.measurement_type}: {m.value:.1f} {m.unit} (conf {m.confidence_score:.2f})")
 
     y_pos = 22
     for line in hud_lines[:6]:
-        cv2.putText(canvas, line, (12, y_pos), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 0, 0), 3, cv2.LINE_AA)
-        cv2.putText(canvas, line, (12, y_pos), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (240, 255, 240), 1, cv2.LINE_AA)
+        cv2.putText(canvas, line, (12, y_pos), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(canvas, line, (12, y_pos), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (240, 255, 240) if plane_prob >= 0.5 else (100, 210, 255), 1, cv2.LINE_AA)
         y_pos += 20
 
     return canvas
@@ -189,6 +195,10 @@ def _iqr_aggregate(values: List[float]) -> Tuple[float, float, Tuple[float, floa
     return round(median_val, 2), round(iqr, 2), (round(ci_low, 2), round(ci_high, 2))
 
 
+class ModelCheckpointError(RuntimeError):
+    """Raised when a model checkpoint exists but cannot be loaded or validated."""
+
+
 class UltrasoundInferenceEngine:
     """
     Modular medical computer-vision inference engine for single ultrasound images and videos.
@@ -202,33 +212,65 @@ class UltrasoundInferenceEngine:
     ) -> None:
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         default_ckpt = BASE_DIR / "AI" / "models" / "weights" / "fetal_head_unet_best.pt"
-        self.checkpoint_path = Path(checkpoint_path) if checkpoint_path else default_ckpt
+        explicit_ckpt = checkpoint_path is not None
+        self.checkpoint_path = Path(checkpoint_path) if explicit_ckpt else default_ckpt
 
         self.model = FetalHeadUNet(in_channels=1, num_classes=3, base_filters=24, use_context_stage=False).to(self.device)
         self.plane_classifier: Optional[StandardPlaneClassifier] = None
         self.preprocessing_config = PreprocessingConfig()
-        self.model_version_tag = "FetalHeadUNet-untrained"
+        self.model_version_tag = "FetalHeadUNet-unloaded"
 
-        if self.checkpoint_path.exists():
-            self.load_checkpoint(self.checkpoint_path)
+        if not self.checkpoint_path.is_file():
+            source = "requested" if explicit_ckpt else "configured default"
+            raise FileNotFoundError(
+                f"The {source} model checkpoint was not found: {self.checkpoint_path}. "
+                "Refusing to run inference without trained weights."
+            )
+        self.load_checkpoint(self.checkpoint_path)
         self.model.eval()
 
     def load_checkpoint(self, path: Path) -> None:
-        ckpt = torch.load(str(path), map_location=self.device, weights_only=False)
+        try:
+            ckpt = torch.load(str(path), map_location=self.device, weights_only=False)
+        except Exception as exc:
+            raise ModelCheckpointError(
+                f"Invalid model checkpoint '{path}': unable to read checkpoint file."
+            ) from exc
+
+        if not isinstance(ckpt, dict):
+            raise ModelCheckpointError(
+                f"Invalid model checkpoint '{path}': expected a checkpoint dictionary."
+            )
         state_dict = ckpt.get("model_state_dict", ckpt)
+        if not isinstance(state_dict, dict) or not state_dict:
+            raise ModelCheckpointError(
+                f"Invalid model checkpoint '{path}': missing model weights."
+            )
         use_ctx = bool(ckpt.get("use_context_stage", "enc4.block.0.weight" in state_dict))
         base_filters = int(ckpt.get("base_filters", 24))
-        self.model = FetalHeadUNet(
+        model = FetalHeadUNet(
             in_channels=1,
             num_classes=3,
             base_filters=base_filters,
             use_context_stage=use_ctx,
         ).to(self.device)
-        self.model.load_state_dict(state_dict)
+        try:
+            model.load_state_dict(state_dict)
+        except Exception as exc:
+            raise ModelCheckpointError(
+                f"Invalid model checkpoint '{path}': model weights are incompatible."
+            ) from exc
+        self.model = model
         if "plane_classifier_state_dict" in ckpt and ckpt["plane_classifier_state_dict"]:
-            self.plane_classifier = StandardPlaneClassifier(in_channels=1, base_filters=16).to(self.device)
-            self.plane_classifier.load_state_dict(ckpt["plane_classifier_state_dict"])
-            self.plane_classifier.eval()
+            plane_classifier = StandardPlaneClassifier(in_channels=1, base_filters=16).to(self.device)
+            try:
+                plane_classifier.load_state_dict(ckpt["plane_classifier_state_dict"])
+            except Exception as exc:
+                raise ModelCheckpointError(
+                    f"Invalid model checkpoint '{path}': plane classifier weights are incompatible."
+                ) from exc
+            plane_classifier.eval()
+            self.plane_classifier = plane_classifier
         else:
             self.plane_classifier = None
         if "preprocessing_config" in ckpt and isinstance(ckpt["preprocessing_config"], dict):
@@ -303,7 +345,10 @@ class UltrasoundInferenceEngine:
         warnings = list(quality.warnings) + list(extraction.warnings)
         if plane_prob < 0.50:
             warnings.append(
-                f"Low standard-plane probability ({plane_prob:.2f}); image may not represent an optimal biometric plane."
+                f"Model plane score ({plane_prob * 100:.1f}%) is below the configured 50% threshold."
+            )
+            warnings.append(
+                "This model flag does not identify an anatomical view or establish clinical image quality. Review outputs independently."
             )
 
         out_dir = Path(output_dir) if output_dir else (BASE_DIR / "results" / "annotated_videos")

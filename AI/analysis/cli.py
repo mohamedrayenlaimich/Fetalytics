@@ -6,7 +6,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from AI.analysis.pipelines import UltrasoundInferenceEngine
+from AI.analysis.pipelines import ModelCheckpointError, UltrasoundInferenceEngine
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -25,9 +25,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ERROR] Input file not found: {inp}", file=sys.stderr)
         return 1
 
-    engine = UltrasoundInferenceEngine(
-        checkpoint_path=Path(args.checkpoint) if args.checkpoint else None
-    )
+    try:
+        engine = UltrasoundInferenceEngine(
+            checkpoint_path=Path(args.checkpoint) if args.checkpoint else None
+        )
+    except (FileNotFoundError, ModelCheckpointError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
 
     if inp.suffix.lower() in {".mp4", ".avi", ".mov"}:
         res = engine.analyze_video(
